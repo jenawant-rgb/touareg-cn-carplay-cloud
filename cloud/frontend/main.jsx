@@ -178,9 +178,6 @@ function Sensors({ d }) {
                       ? "未关"
                       : "已关"}
               </strong>
-              {key === "doorsOpen" && doors && (
-                <em className="sensor-more">{showDoors ? "收起四门" : "看四门"}</em>
-              )}
             </>
           );
           const cls = val == null ? "unknown" : val !== lock ? "warning" : "";
@@ -195,6 +192,7 @@ function Sensors({ d }) {
                 aria-controls="door-details"
               >
                 {content}
+                <ChevronRight className="sensor-chevron" size={14} aria-hidden="true" />
               </button>
             );
           }
@@ -202,13 +200,19 @@ function Sensors({ d }) {
         })}
       </div>
       {showDoors && doors && (
-        <div className="door-details" id="door-details" aria-label="四门状态明细">
-          {doorLabels.map(([key, label]) => (
-            <div key={key} className={doors[key] ? "door-row warning" : "door-row"}>
-              <span>{label}</span>
-              <strong>{doors[key] ? "未关" : "已关"}</strong>
-            </div>
-          ))}
+        <div className="door-details" id="door-details" aria-label="四门分别状态">
+          <div className="door-details-title">
+            <b>四门分别状态</b>
+            <small>任一未关，上方车门显示“未关”</small>
+          </div>
+          <div className="door-grid">
+            {doorLabels.map(([key, label]) => (
+              <div key={key} className={doors[key] ? "door-row is-open" : "door-row"}>
+                <span>{label}</span>
+                <strong>{doors[key] ? "未关" : "已关"}</strong>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </>
@@ -788,7 +792,7 @@ function Status({ row, now, parking, open, stale, controls, reload, amap, mainte
           </h3>
           <Sensors d={d} />
           <small className="hint">
-            门窗为分组读数，车门已关不代表车辆已上锁。
+            点击“车门”可查看四门分别状态；任一门未关时上方显示“未关”。车门已关不代表车辆已上锁。
           </small>
         </section>
         {controls && <Controls {...{ controls, row, recent, reload }} />}

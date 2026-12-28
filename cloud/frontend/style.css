@@ -339,33 +339,96 @@ h3 small,
   border: 0;
   background: transparent;
   cursor: pointer;
+  position: relative;
+  width: 100%;
+  min-width: 0;
 }
-.sensor-more {
-  margin-top: 1px;
-  font-size: 11px;
-  font-style: normal;
+.sensor-button:active {
+  opacity: 0.72;
+}
+.sensor-chevron {
+  position: absolute;
+  top: 0;
+  right: 5px;
+  color: #78949a;
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+.sensor-button[aria-expanded="true"] .sensor-chevron {
+  transform: rotate(90deg);
   color: var(--green);
 }
 .door-details {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
-  margin: -4px -6px 14px;
-  padding: 11px 6px;
-  border-radius: 12px;
+  margin: -4px 0 14px;
+  padding: 12px 10px 11px;
+  border: 1px solid #e0ecec;
+  border-radius: 14px;
   background: #f4f8f8;
+}
+.door-details-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 3px 9px;
+}
+.door-details-title b {
+  font-size: 13px;
+  color: #26434a;
+  font-weight: 600;
+}
+.door-details-title small {
+  color: #71888e;
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: right;
+}
+.door-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 .door-row {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 3px;
-  font-size: 12px;
+  justify-content: space-between;
+  min-height: 42px;
+  padding: 8px 11px;
+  border: 1px solid #e0ecec;
+  border-radius: 10px;
+  background: #fff;
   color: var(--muted);
+  font-size: 13px;
+}
+.door-row span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.door-row span::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #55a89c;
+  content: "";
+  flex: none;
 }
 .door-row strong {
-  font-size: 15px;
   color: var(--green);
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.door-row.is-open {
+  border-color: #efd2bd;
+  background: #fff7ef;
+  color: #8d4b1f;
+}
+.door-row.is-open span::before {
+  background: #d88945;
+}
+.door-row.is-open strong {
+  color: #9c4510;
 }
 .sensors span {
   color: var(--muted);
