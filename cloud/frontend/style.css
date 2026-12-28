@@ -1046,7 +1046,6 @@ dialog.mapdialog[open] {
 }
 .bar span {
   width: 70%;
-  min-height: 4px;
   border-radius: 6px 6px 2px 2px;
   background: linear-gradient(#14746c, #91d3b3);
 }

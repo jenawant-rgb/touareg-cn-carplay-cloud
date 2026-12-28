@@ -1404,16 +1404,22 @@ function TrendChart({ values, unit, color = "#14746c", label = "趋势图" }) {
 
 function Bars({ items, unit }) {
   if (!items.length) return <div className="chart-empty">暂无数据</div>;
-  const max = Math.max(...items.map((x) => x.value), 1);
+  const max = Math.max(...items.map((x) => x.value), 0);
+  const barMaxHeight = 112;
   return (
     <div className="bars" aria-label="柱状图">
-      {items.map((item) => (
-        <div className="bar" key={item.label + item.value}>
-          <b>{item.value.toFixed(1)}{unit}</b>
-          <span style={{ height: Math.max(4, (item.value / max) * 100) + "%" }} />
-          <small>{item.label}</small>
-        </div>
-      ))}
+      {items.map((item) => {
+        const height = max > 0 && item.value > 0
+          ? Math.max(4, (item.value / max) * barMaxHeight)
+          : 0;
+        return (
+          <div className="bar" key={item.label + item.value}>
+            <b>{item.value.toFixed(1)}{unit}</b>
+            <span style={{ height: height + "px" }} />
+            <small>{item.label}</small>
+          </div>
+        );
+      })}
     </div>
   );
 }
