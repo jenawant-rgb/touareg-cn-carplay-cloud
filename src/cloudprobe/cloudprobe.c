@@ -1047,7 +1047,10 @@ int main(int argc, char **argv) {
                             last_snapshot_size == (long long)snapshot_stat.st_size);
                 if (!changed && !pending) {
                     if (once) break;
-                    sleep((unsigned int)c.interval);
+                    // Event-woken CloudSense writes this file. Poll it every
+                    // second (instead of the normal 5s upload cadence) so an
+                    // event-triggered snapshot is uploaded within ~1s.
+                    sleep((unsigned int)(c.local_snapshot_file[0] ? 1 : c.interval));
                     continue;
                 }
             }
@@ -1150,7 +1153,15 @@ int main(int argc, char **argv) {
         snprintf(detail, sizeof(detail), "%s", detail_next);
         seq++;
         if (once) break;
-        sleep((unsigned int)c.interval);
+        // With a local snapshot file, check for an event-woken write again
+        // within a second. If an offline backlog still has pending items, use
+        // the configured interval so a failing network is not hammered.
+        if (c.local_snapshot_file[0] && snapshot_stat_ok
+                && !spool_has_pending(&c)) {
+            sleep(1);
+        } else {
+            sleep((unsigned int)c.interval);
+        }
     }
     return 0;
 }
