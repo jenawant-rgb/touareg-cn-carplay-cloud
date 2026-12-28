@@ -192,7 +192,6 @@ function Sensors({ d }) {
                 aria-controls="door-details"
               >
                 {content}
-                <ChevronRight className="sensor-chevron" size={14} aria-hidden="true" />
               </button>
             );
           }
@@ -792,7 +791,7 @@ function Status({ row, now, parking, open, stale, controls, reload, amap, mainte
           </h3>
           <Sensors d={d} />
           <small className="hint">
-            点击“车门”可查看四门分别状态；任一门未关时上方显示“未关”。车门已关不代表车辆已上锁。
+            车门已关不代表车辆已上锁。
           </small>
         </section>
         {controls && <Controls {...{ controls, row, recent, reload }} />}
