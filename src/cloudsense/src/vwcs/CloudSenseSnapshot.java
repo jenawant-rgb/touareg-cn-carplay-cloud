@@ -23,6 +23,7 @@ final class CloudSenseSnapshot {
         Double[] tires = new Double[4];
         Boolean parked = null, locked = null;
         Boolean doorsOpen = null, windowsOpen = null, roofOpen = null, trunkOpen = null;
+        Boolean[] doorBits = null;
         Boolean gearP = null;
         Integer gearMode = null;
         Double gpsLat = null, gpsLon = null;
@@ -46,8 +47,10 @@ final class CloudSenseSnapshot {
             Boolean d1 = bool(mid.get("doorStateCoDriver"));
             Boolean d2 = bool(mid.get("doorStateRearDriver"));
             Boolean d3 = bool(mid.get("doorStateRearCoDriver"));
-            if (d0 != null && d1 != null && d2 != null && d3 != null)
+            if (d0 != null && d1 != null && d2 != null && d3 != null) {
+                doorBits = new Boolean[] { d0, d1, d2, d3 };
                 doorsOpen = new Boolean(d0.booleanValue() || d1.booleanValue() || d2.booleanValue() || d3.booleanValue());
+            }
         }
         // updateVehicleStandstill=true is a read-only proof of 0 km/h. Use that only when
         // the high-frequency vehicleSpeed callback is absent (this probe path did not
@@ -120,7 +123,11 @@ final class CloudSenseSnapshot {
                 Boolean d = bool(pm.get("doorsOpen"));
                 Boolean r = bool(pm.get("roofOpen"));
                 if (w != null) windowsOpen = w;
-                if (d != null) doorsOpen = d;
+                // Aircon only has the aggregate door flag and may keep a stale
+                // open value after shutdown. Detail from all four door booleans
+                // is authoritative for both the OR summary and the UI details;
+                // use Aircon only as a fallback when detail is unavailable.
+                if (d != null && doorBits == null) doorsOpen = d;
                 if (r != null) roofOpen = r;
             }
         }
@@ -172,6 +179,12 @@ final class CloudSenseSnapshot {
         b.append(",\"trunkKnown\":").append(trunkKnown);
         b.append(",\"lockKnown\":").append(lockKnown);
         b.append(",\"doorsOpen\":").append(boolOrNull(doorsOpen));
+        if (doorBits != null) {
+            b.append(",\"doors\":{\"driver\":").append(doorBits[0].booleanValue());
+            b.append(",\"coDriver\":").append(doorBits[1].booleanValue());
+            b.append(",\"rearDriver\":").append(doorBits[2].booleanValue());
+            b.append(",\"rearCoDriver\":").append(doorBits[3].booleanValue()).append("}");
+        }
         b.append(",\"windowsOpen\":").append(boolOrNull(windowsOpen));
         b.append(",\"roofOpen\":").append(boolOrNull(roofOpen));
         b.append(",\"trunkOpen\":").append(boolOrNull(trunkOpen));

@@ -148,34 +148,70 @@ function useModalScrollLock(open) {
     return unlockModalScroll;
   }, [open]);
 }
+const doorLabels = [
+  ["driver", "主驾"],
+  ["coDriver", "副驾"],
+  ["rearDriver", "左后"],
+  ["rearCoDriver", "右后"],
+];
 function Sensors({ d }) {
+  const [showDoors, setShowDoors] = useState(false);
+  const doors = d.doors && doorLabels.every(([key]) => typeof d.doors[key] === "boolean") ? d.doors : null;
   return (
-    <div className="sensors">
-      {Object.entries(sensors).map(([key, [label, Icon]]) => {
-        const val = d[key],
-          lock = key === "locked";
-        return (
-          <div
-            key={key}
-            className={val == null ? "unknown" : val !== lock ? "warning" : ""}
-          >
-            <Icon size={23} />
-            <span>{label}</span>
-            <strong>
-              {val == null
-                ? "—"
-                : lock
-                  ? val
-                    ? "已上锁"
-                    : "未锁车"
-                  : val
-                    ? "未关"
-                    : "已关"}
-            </strong>
-          </div>
-        );
-      })}
-    </div>
+    <>
+      <div className="sensors">
+        {Object.entries(sensors).map(([key, [label, Icon]]) => {
+          const val = d[key],
+            lock = key === "locked";
+          const content = (
+            <>
+              <Icon size={23} />
+              <span>{label}</span>
+              <strong>
+                {val == null
+                  ? "—"
+                  : lock
+                    ? val
+                      ? "已上锁"
+                      : "未锁车"
+                    : val
+                      ? "未关"
+                      : "已关"}
+              </strong>
+              {key === "doorsOpen" && doors && (
+                <em className="sensor-more">{showDoors ? "收起四门" : "看四门"}</em>
+              )}
+            </>
+          );
+          const cls = val == null ? "unknown" : val !== lock ? "warning" : "";
+          if (key === "doorsOpen" && doors) {
+            return (
+              <button
+                key={key}
+                type="button"
+                className={"sensor-button " + cls}
+                onClick={() => setShowDoors((v) => !v)}
+                aria-expanded={showDoors}
+                aria-controls="door-details"
+              >
+                {content}
+              </button>
+            );
+          }
+          return <div key={key} className={cls}>{content}</div>;
+        })}
+      </div>
+      {showDoors && doors && (
+        <div className="door-details" id="door-details" aria-label="四门状态明细">
+          {doorLabels.map(([key, label]) => (
+            <div key={key} className={doors[key] ? "door-row warning" : "door-row"}>
+              <span>{label}</span>
+              <strong>{doors[key] ? "未关" : "已关"}</strong>
+            </div>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 function Measures({ d }) {

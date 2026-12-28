@@ -245,6 +245,14 @@ class Maintenance(BaseModel):
     intervalKm: float = Field(ge=1000, le=50000)
 
 
+class DoorStates(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    driver: StrictBool
+    coDriver: StrictBool
+    rearDriver: StrictBool
+    rearCoDriver: StrictBool
+
+
 class Snapshot(BaseModel):
     # Match the Java snapshot, discarding unrelated cabin/driver information.
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False, strict=True)
@@ -252,6 +260,7 @@ class Snapshot(BaseModel):
     airOpeningsKnown: StrictBool
     trunkKnown: StrictBool
     doorsOpen: StrictBool | None = None
+    doors: DoorStates | None = None
     windowsOpen: StrictBool | None = None
     roofOpen: StrictBool | None = None
     trunkOpen: StrictBool | None = None
@@ -296,6 +305,10 @@ class Snapshot(BaseModel):
             data[k] = valid(getattr(self, k), *bounds)
         if data["speedKmh"] is None or (data["parked"] and data["speedKmh"] > 0):
             data["parked"] = None
+        if self.airOpeningsKnown and self.doors is not None:
+            details = self.doors.model_dump()
+            data["doors"] = details
+            data["doorsOpen"] = any(details.values())
         if self.position is not None:
             data["position"] = self.position.model_dump()
         return data

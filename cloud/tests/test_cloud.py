@@ -105,6 +105,31 @@ def test_snapshot(client):
     assert body["trips"][0]["km"] == 1.5
 
 
+def test_snapshot_door_details_drive_or_summary(client):
+    t = int(time.time())
+    assert client.post("/api/session", json={"key": OWNER}).is_success
+    closed = {
+        "driver": False, "coDriver": False,
+        "rearDriver": False, "rearCoDriver": False,
+    }
+    assert client.post(
+        "/api/snapshots",
+        json=sample(t - 5, doorsOpen=True, doors=closed),
+        headers=AUTH,
+    ).is_success
+    latest = client.get("/api/dashboard").json()["history"][0]["data"]
+    assert latest["doors"] == closed
+    assert latest["doorsOpen"] is False  # four-door OR supersedes stale aggregate
+
+    opened = dict(closed, rearDriver=True)
+    assert client.post(
+        "/api/snapshots", json=sample(t, doorsOpen=False, doors=opened), headers=AUTH
+    ).is_success
+    latest = client.get("/api/dashboard").json()["history"][0]["data"]
+    assert latest["doors"] == opened
+    assert latest["doorsOpen"] is True
+
+
 def test_demo(tmp_path):
     with TestClient(create_app(True, f"sqlite:///{tmp_path}/demo.db")) as c:
         assert (
