@@ -533,6 +533,19 @@ def trips(rows, tank_capacity=TANK_CAPACITY_L, with_track=False):
                     startPosition=start_position,
                 )
                 item.update(trip_metrics(segment, tank_capacity))
+                if item["position"] is None:
+                    # Underground/weak GPS: the final parked snapshot often has no
+                    # position. Keep the exact endpoint null, but expose the last
+                    # valid in-trip fix (and its time) for an explicitly approximate UI.
+                    for row in reversed(segment):
+                        pos = row["data"].get("position")
+                        if pos:
+                            item["lastKnownPosition"] = dict(
+                                lat=pos.get("lat"),
+                                lon=pos.get("lon"),
+                                captured=row["captured"],
+                            )
+                            break
                 if with_track:
                     item["track"] = trip_track(segment, item.get("startPosition"))
                 result.append(item)
