@@ -346,17 +346,6 @@ h3 small,
 .sensor-button:active {
   opacity: 0.72;
 }
-.sensor-chevron {
-  position: absolute;
-  top: 0;
-  right: 5px;
-  color: #78949a;
-  transition: transform 0.16s ease, color 0.16s ease;
-}
-.sensor-button[aria-expanded="true"] .sensor-chevron {
-  transform: rotate(90deg);
-  color: var(--green);
-}
 .door-details {
   margin: -4px 0 14px;
   padding: 12px 10px 11px;
