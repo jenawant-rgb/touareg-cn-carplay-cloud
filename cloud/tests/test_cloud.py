@@ -970,6 +970,82 @@ def test_maintenance_reminder_defaults_and_due_state(client):
     assert data["remainingKm"] == -345 and data["due"] is True
 
 
+def test_maintenance_levels_and_alert_nodes(client):
+    now = int(time.time())
+    assert client.post("/api/session", json={"key": OWNER}).is_success
+
+    def snap(captured, odo):
+        assert client.post(
+            "/api/snapshots",
+            json=sample(captured, odoKm=odo, fuelPct=50),
+            headers=AUTH,
+        ).is_success
+
+    def maintenance_alerts(view):
+        return [
+            alert
+            for alert in view["alerts"]
+            if (alert.get("message") or "").startswith(("距下次保养", "保养已"))
+        ]
+
+    snap(now - 500, 10000)
+    assert client.post(
+        "/api/maintenance", json={"lastOdoKm": 10000, "intervalKm": 12000}
+    ).is_success
+    view = client.get("/api/dashboard").json()
+    assert view["maintenance"]["remainingKm"] == 12000
+    assert view["maintenance"]["level"] == "ok"
+    assert view["maintenance"]["soon"] is False
+    assert maintenance_alerts(view) == []
+
+    snap(now - 400, 20000)
+    view = client.get("/api/dashboard").json()
+    assert view["maintenance"]["remainingKm"] == 2000
+    assert view["maintenance"]["level"] == "warn"
+    assert view["maintenance"]["due"] is False
+    notices = maintenance_alerts(view)
+    assert len(notices) == 1 and "2000" in notices[0]["message"]
+    assert len(maintenance_alerts(client.get("/api/dashboard").json())) == 1
+
+    snap(now - 300, 21500)
+    view = client.get("/api/dashboard").json()
+    assert view["maintenance"]["remainingKm"] == 500
+    assert view["maintenance"]["level"] == "warn"
+    notices = maintenance_alerts(view)
+    assert len(notices) == 2 and "500" in notices[-1]["message"]
+
+    snap(now - 200, 21501)
+    view = client.get("/api/dashboard").json()
+    assert view["maintenance"]["remainingKm"] == 499
+    assert view["maintenance"]["level"] == "low"
+    assert len(maintenance_alerts(view)) == 2
+
+    snap(now - 100, 22000)
+    view = client.get("/api/dashboard").json()
+    assert view["maintenance"]["remainingKm"] == 0
+    assert view["maintenance"]["level"] == "low"
+    assert view["maintenance"]["due"] is True
+    notices = maintenance_alerts(view)
+    assert len(notices) == 3 and "到期" in notices[-1]["message"]
+    assert len(maintenance_alerts(client.get("/api/dashboard").json())) == 3
+
+    # A new maintenance setting starts a fresh reminder cycle.
+    assert client.post(
+        "/api/maintenance", json={"lastOdoKm": 22000, "intervalKm": 12000}
+    ).is_success
+    view = client.get("/api/dashboard").json()
+    assert view["maintenance"]["remainingKm"] == 12000
+    assert view["maintenance"]["level"] == "ok"
+    snap(now - 50, 32000)
+    view = client.get("/api/dashboard").json()
+    assert view["maintenance"]["level"] == "warn"
+    assert len(maintenance_alerts(view)) == 4
+    assert client.post(
+        "/api/maintenance", json={"lastOdoKm": 22000, "intervalKm": 12000}
+    ).is_success
+    assert len(maintenance_alerts(client.get("/api/dashboard").json())) == 4
+
+
 def test_parking_history_uses_persisted_trip_endpoints(client):
     now = int(time.time())
     assert client.post("/api/session", json={"key": OWNER}).is_success

@@ -1184,7 +1184,7 @@ dialog.mapdialog[open] {
   font-size: 13px;
 }
 .service-note b { font-size: 15px; }
-.service-note small { margin-left: auto; opacity: .7; }
+.service-note small { margin-left: auto; color: inherit; }
 .service-note.warn { background: #fdf4dd; color: #8b5b0b; }
 .service-note.low { background: #fde9e4; color: #9e2d23; }
 .maintenance-result { padding: 8px 0 2px; }
