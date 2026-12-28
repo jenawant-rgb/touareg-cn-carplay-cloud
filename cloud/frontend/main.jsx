@@ -94,6 +94,8 @@ const age = (s) =>
       : s < 86400
         ? Math.floor(s / 3600) + " 小时前"
         : Math.floor(s / 86400) + " 天前";
+const maintenanceTone = (data) =>
+  data?.level === "low" ? "low" : data?.level === "warn" ? "warn" : "";
 async function api(path, method = "GET", body) {
   const response = await fetch("/api/" + path, {
     method,
@@ -766,7 +768,7 @@ function Status({ row, now, parking, open, stale, controls, reload, amap, mainte
           )}
         </div>
         {maintenance?.lastOdoKm != null && maintenance.remainingKm != null && (
-          <div className={"service-note " + (maintenance.due ? "low" : maintenance.soon ? "warn" : "")}>
+          <div className={"service-note " + maintenanceTone(maintenance)}>
             <span>{maintenance.due ? "保养已超期" : "距下次保养"}</span>
             <b>{Math.abs(maintenance.remainingKm)} km</b>
             <small>下次 {Math.round(maintenance.nextOdoKm)} km</small>
@@ -824,7 +826,7 @@ function Records({ items, open, mode, onDelete }) {
           ? "最近 60 次采集 · 点击查看详情"
           : mode === "trips"
             ? "按连续移动与停车读数估算，数据中断可能漏记。"
-            : "停车时门窗未关，或油量 / 胎压越过低阈值时记录。"}
+            : "停车时门窗未关、油量 / 胎压越过低阈值，或保养剩余里程到达提醒节点时记录。"}
       </small>
       {!items.length && <div className="empty">暂无记录</div>}
       {items.map((r) =>
@@ -1727,7 +1729,7 @@ function MaintenanceForm({ data, reload }) {
         </button>
       )}
       {data?.remainingKm != null && (
-        <p className={"maintenance-result " + (data.due ? "low" : data.soon ? "warn" : "")}>
+        <p className={"maintenance-result " + maintenanceTone(data)}>
           {data.due ? "已超出保养里程 " : "距下次保养还差 "}
           <b>{Math.abs(data.remainingKm)} km</b>
           {data.nextOdoKm != null ? " · 下次 " + Math.round(data.nextOdoKm) + " km" : ""}
@@ -1924,7 +1926,7 @@ function App() {
             <button
               className="header-icon"
               onClick={openAlerts}
-              aria-label={`离车提醒（${alertCount}）`}
+              aria-label={`用车提醒（${alertCount}）`}
             >
               <Bell size={19} />
               {alertCount > 0 && (

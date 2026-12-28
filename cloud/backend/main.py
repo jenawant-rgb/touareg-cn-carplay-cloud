@@ -156,6 +156,14 @@ parking_place_deletions = Table(
     Column("deleted_at", BigInteger, nullable=False),
 )
 
+maintenance_alerts = Table(
+    "maintenance_alerts",
+    DB,
+    Column("id", Integer, primary_key=True),
+    Column("time", BigInteger, nullable=False),
+    Column("message", String(200), nullable=False),
+)
+
 
 daily_stats = Table(
     "daily_stats",
@@ -208,6 +216,28 @@ def parking_place_key(lat, lon):
     lat = round(float(lat), 4) + 0.0
     lon = round(float(lon), 4) + 0.0
     return f"{lat:.4f},{lon:.4f}"
+
+
+def maintenance_level(remaining):
+    if remaining is None:
+        return None
+    if remaining < 500:
+        return "low"
+    if remaining <= 2000:
+        return "warn"
+    return "ok"
+
+
+def maintenance_alert_stage(remaining):
+    if remaining is None:
+        return 0
+    if remaining <= 0:
+        return 3
+    if remaining <= 500:
+        return 2
+    if remaining <= 2000:
+        return 1
+    return 0
 
 
 class Position(BaseModel):
@@ -635,6 +665,7 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         )
     engine = create_engine(url or "sqlite://", pool_pre_ping=True)
     sessions = {}
+    maintenance_lock = Lock()
     demo_db = MetaData()
     live_clients = {}
     live_tasks = set()
@@ -876,8 +907,14 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
 
     @app.post("/api/maintenance", dependencies=[Depends(viewer)])
     def set_maintenance(payload: Maintenance):
+        unchanged = (
+            read_setting("service_last_odo_km") == str(payload.lastOdoKm)
+            and read_setting("service_interval_km") == str(payload.intervalKm)
+        )
         write_setting("service_last_odo_km", payload.lastOdoKm)
         write_setting("service_interval_km", payload.intervalKm)
+        if not unchanged:
+            write_setting("service_alert_stage", 0)
         notify_live()
         return {"ok": True}
 
@@ -1724,9 +1761,12 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
                 nextOdoKm=None,
                 remainingKm=None,
                 due=False,
+                soon=False,
+                level=None,
             )
         next_odo = round(last + interval, 1)
         remaining = round(next_odo - current, 1) if current is not None else None
+        level = maintenance_level(remaining)
         return dict(
             lastOdoKm=last,
             intervalKm=interval,
@@ -1734,8 +1774,48 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
             nextOdoKm=next_odo,
             remainingKm=remaining,
             due=(remaining is not None and remaining <= 0),
-            soon=(remaining is not None and 0 < remaining <= 1000),
+            soon=(level == "warn"),
+            level=level,
         )
+
+    def record_maintenance_alert(maintenance):
+        remaining = maintenance.get("remainingKm")
+        stage = maintenance_alert_stage(remaining)
+        if stage == 0:
+            return
+        if stage == 3:
+            message = (
+                "保养已到期，请尽快安排保养"
+                if remaining == 0
+                else f"保养已超期 {abs(remaining):.0f} km，请尽快安排保养"
+            )
+        elif stage == 2:
+            message = f"距下次保养只剩 {remaining:.0f} km，请尽快安排保养"
+        else:
+            message = f"距下次保养还剩 {remaining:.0f} km"
+        with maintenance_lock, engine.begin() as conn:
+            previous = conn.scalar(
+                select(settings.c.value).where(settings.c.key == "service_alert_stage")
+            )
+            try:
+                previous = int(previous or 0)
+            except (TypeError, ValueError):
+                previous = 0
+            if stage <= previous:
+                return
+            conn.execute(
+                maintenance_alerts.insert().values(
+                    time=int(time.time()), message=message
+                )
+            )
+            conn.execute(
+                delete(settings).where(settings.c.key == "service_alert_stage")
+            )
+            conn.execute(
+                settings.insert().values(
+                    key="service_alert_stage", value=str(stage)
+                )
+            )
 
 
     def parking_history_payload(rows, limit=20):
@@ -1862,6 +1942,8 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
             trip for trip in all_trips if trip["start"] in active_trip_starts
         ]
         save_fuel_events(rows)
+        maintenance = maintenance_payload(rows)
+        record_maintenance_alert(maintenance)
         alerts = []
         previous = set()
         last_fuel = None
@@ -1896,6 +1978,19 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
                         )
                     )
                 last_tires[wheel] = value
+        with engine.connect() as conn:
+            stored_alerts = (
+                conn.execute(
+                    select(maintenance_alerts.c.time, maintenance_alerts.c.message)
+                )
+                .mappings()
+                .all()
+            )
+        alerts.extend(
+            dict(time=row["time"], fields=[], message=row["message"])
+            for row in stored_alerts
+        )
+        alerts.sort(key=lambda alert: alert["time"], reverse=True)
         try:
             alerts_seen = int(float(read_setting("alerts_seen_at", 0) or 0))
         except (TypeError, ValueError):
@@ -1945,9 +2040,9 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
                 week=week_summary(daily, now),
                 tire=tire_summary(daily),
             ),
-            maintenance=maintenance_payload(rows),
+            maintenance=maintenance,
             parkingHistory=parking_history_payload(rows),
-            alerts=alerts[::-1][:50],
+            alerts=alerts[:50],
             alertsSeenAt=alerts_seen,
             parking=parking_located,
             parkingMissing=parking_missing,
