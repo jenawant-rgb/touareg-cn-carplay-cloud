@@ -866,8 +866,10 @@ function TripDetail({ trip, amap, onDelete }) {
   const mapObj = useRef(null);
   const startLat = trip.startPosition ? Number(trip.startPosition.lat) : null;
   const startLon = trip.startPosition ? Number(trip.startPosition.lon) : null;
-  const endLat = trip.position ? Number(trip.position.lat) : null;
-  const endLon = trip.position ? Number(trip.position.lon) : null;
+  const lastKnown = !trip.position && trip.lastKnownPosition ? trip.lastKnownPosition : null;
+  const endPosition = trip.position || lastKnown;
+  const endLat = endPosition ? Number(endPosition.lat) : null;
+  const endLon = endPosition ? Number(endPosition.lon) : null;
   useEffect(() => {
     let cancelled = false;
     setAddresses({ start: "", end: "" });
@@ -929,7 +931,7 @@ function TripDetail({ trip, amap, onDelete }) {
         });
         map.add(line);
         map.add(new AMap.Marker({ position: path[0], title: "起点" }));
-        map.add(new AMap.Marker({ position: path[path.length - 1], title: "终点" }));
+        map.add(new AMap.Marker({ position: path[path.length - 1], title: trip.position ? "终点" : "最后有效定位" }));
         map.setFitView([line], false, [40, 40, 40, 40]);
         mapObj.current = map;
       })
@@ -944,7 +946,9 @@ function TripDetail({ trip, amap, onDelete }) {
     : "未记录起点位置";
   const endText = trip.position
     ? addresses.end || (failed.end ? "地址暂不可用" : "正在获取终点地址…")
-    : "未记录终点位置";
+    : lastKnown
+      ? addresses.end || (failed.end ? "最后有效定位地址暂不可用" : "正在获取最后有效定位地址…")
+      : "未记录终点位置";
   const num = (v, unit = "") => (v == null ? "—" : v + unit);
   const tires = trip.tiresEnd || {};
   const tireText = [["fl", "左前"], ["fr", "右前"], ["rl", "左后"], ["rr", "右后"]]
@@ -970,6 +974,7 @@ function TripDetail({ trip, amap, onDelete }) {
       <h3>起终点</h3>
       <p className="trip-address"><b>起点</b>{startText}</p>
       <p className="trip-address"><b>终点</b>{endText}</p>
+      {lastKnown && <small>停车时无 GPS；以上是 {date(lastKnown.captured)} 的最后有效定位（近似，不是精确停车点）。</small>}
       <h3>行程轨迹</h3>
       {track === null ? (
         <small>正在加载行程轨迹…</small>

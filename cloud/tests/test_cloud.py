@@ -776,6 +776,31 @@ def test_trip_details_include_speed_fuel_and_samples(client):
     assert len(detail["track"]) == 4
 
 
+def test_trip_endpoint_uses_last_valid_in_trip_position_when_park_has_no_gps(client):
+    now = int(time.time())
+    c = client
+    c.post("/api/session", json={"key": OWNER})
+    enable_trip_recording(c)
+    posts = [
+        sample(now - 300, parked=True, speedKmh=0, odoKm=1000),
+        sample(now - 270, parked=False, speedKmh=20, odoKm=1001),
+        sample(now - 240, parked=False, speedKmh=15, odoKm=1002),
+        sample(now - 210, parked=True, speedKmh=0, odoKm=1003),
+    ]
+    for post, lat, lon in zip(posts, (37.0, 37.01, 37.02, None), (121.0, 121.01, 121.02, None)):
+        if lat is not None:
+            post["position"] = {"lat": lat, "lon": lon}
+        assert c.post("/api/snapshots", json=post, headers=AUTH).is_success
+    trip = c.get("/api/dashboard").json()["trips"][0]
+    assert trip["position"] is None
+    assert trip["lastKnownPosition"] == {
+        "lat": 37.02, "lon": 121.02, "captured": now - 240
+    }
+    detail = c.get(f"/api/trip/{trip['start']}").json()
+    assert detail["position"] is None
+    assert detail["lastKnownPosition"] == trip["lastKnownPosition"]
+
+
 def test_fuel_events_are_detected_and_aggregated(client):
     now = int(time.time())
     c = client
