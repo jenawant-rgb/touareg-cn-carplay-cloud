@@ -114,4 +114,41 @@ else
 fi
 
 ( trap "" HUP; exec "$D/cloudprobe" "$_CFG" >> "$LOG" 2>&1 ) </dev/null &
+
+# Keep /tmp as the live log for existing diagnostics, and mirror it to the
+# first writable SD/USB volume so the card can be pulled for inspection.
+# With no card, nothing changes: /tmp remains the only log (RAM only).
+_SDLOG=""
+for _m in /fs/sda0 /fs/sdb0 /fs/usb0_0 /fs/usb1_0; do
+    [ -d "$_m" ] || continue
+    _d="$_m/touareg_logs"
+    mkdir -p "$_d" 2>/dev/null || continue
+    if : >> "$_d/cloudprobe.log" 2>/dev/null; then _SDLOG="$_d"; break; fi
+done
+if [ -n "$_SDLOG" ]; then
+    if [ -s "$_SDLOG/cloudprobe.log" ]; then
+        cp -f "$_SDLOG/cloudprobe.log" "$_SDLOG/cloudprobe.prev.log" 2>/dev/null
+    fi
+    echo "SD log mirror: $_SDLOG" >> "$LOG"
+    (
+        trap "" HUP
+        n=0
+        while true; do
+            # Small, frequently useful runtime logs.
+            for _f in cloudprobe.log wifi_dev_persist.log wpa_bcm2.log touareg_netd.log dhcp_bcm2.log hostapd_bcm0.log; do
+                cp -f "/tmp/$_f" "$_SDLOG/$_f" 2>/dev/null
+            done
+            cp -f /tmp/cloudsense_snapshot.json "$_SDLOG/cloudsense_snapshot.json" 2>/dev/null
+            cp -f "$DIAG/cloudprobe_guard.txt" "$_SDLOG/cloudprobe_guard.txt" 2>/dev/null
+            # The raw probe JSON is ~175 KB; snapshot it once a minute so it
+            # stays available for field checks without needless SD wear.
+            if [ $((n % 4)) -eq 0 ]; then
+                cp -f /tmp/cloudsense_probe.json "$_SDLOG/cloudsense_probe.json" 2>/dev/null
+            fi
+            n=$((n + 1))
+            sleep 15
+        done
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
 exit 0
