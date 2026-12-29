@@ -1974,10 +1974,7 @@ function PushNotificationSettings() {
           </div>
         )}
       {message && <small role="status">{message}</small>}
-      <small>
-        通过 PWA Web Push 只推送新提醒，不会补发历史记录；iPhone 需 iOS 16.4+
-        并添加到主屏幕。
-      </small>
+      <small>iPhone 需 iOS 16.4+ 并添加到主屏幕。</small>
     </div>
   );
 }
