@@ -2236,19 +2236,31 @@ function App() {
             <MaintenancePage data={state.maintenance} open={show} />
           )}
           {tab === "settings" && (
-            <section className="settings-page">
-              <h2>云·途锐设置</h2>
-              <TripRecordingToggle enabled={tripEnabled} reload={reload} />
+            <div className="settings-page">
+              <div className="settings-head">
+                <h2>云·途锐设置</h2>
+              </div>
+              <section className="settings-card">
+                <TripRecordingToggle enabled={tripEnabled} reload={reload} />
+              </section>
               {!state.demo && (
                 <>
-                  <TankCapacityForm value={state.fuel?.tankCapacityL} reload={reload} />
-                  <PushNotificationSettings />
-                  <PasswordForm />
-                  <PasskeySettings />
+                  <section className="settings-card">
+                    <TankCapacityForm value={state.fuel?.tankCapacityL} reload={reload} />
+                  </section>
+                  <section className="settings-card">
+                    <PushNotificationSettings />
+                  </section>
+                  <section className="settings-card">
+                    <PasswordForm />
+                  </section>
+                  <section className="settings-card">
+                    <PasskeySettings />
+                  </section>
                 </>
               )}
               {state.demo ? (
-                <>
+                <section className="settings-card">
                   <h3>
                     <Radio size={18} aria-hidden="true" />
                     切换模拟场景
@@ -2274,19 +2286,21 @@ function App() {
                       <ChevronRight />
                     </button>
                   ))}
-                </>
+                </section>
               ) : null}
-              <div className="password-form home-screen-help">
-                <h3>
-                  <Smartphone size={18} aria-hidden="true" />
-                  添加到主屏幕
-                </h3>
-                <small>
-                  iPhone 请在 Safari
-                  分享菜单中选择“添加到主屏幕”。离线不保存私人车况。
-                </small>
-              </div>
-            </section>
+              <section className="settings-card">
+                <div className="password-form home-screen-help">
+                  <h3>
+                    <Smartphone size={18} aria-hidden="true" />
+                    添加到主屏幕
+                  </h3>
+                  <small>
+                    iPhone 请在 Safari
+                    分享菜单中选择“添加到主屏幕”。离线不保存私人车况。
+                  </small>
+                </div>
+              </section>
+            </div>
           )}
           <nav aria-label="云·途锐导航">
             {tabs.map(([Icon, label, key]) => {
