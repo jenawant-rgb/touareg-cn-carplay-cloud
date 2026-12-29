@@ -1929,6 +1929,8 @@ function PushNotificationSettings() {
   } else {
     hint = "本机尚未开启。";
   }
+  const canConfigurePush =
+    status?.configured && supported && !needsInstall && !loadError;
 
   return (
     <div className="password-form push-settings">
@@ -1937,44 +1939,38 @@ function PushNotificationSettings() {
         手机通知推送
       </h3>
       <small>{hint}</small>
-      {status?.configured &&
-        supported &&
-        !needsInstall &&
-        !loadError && (
-          <div className="push-actions">
-            {subscription ? (
-              <button
-                type="button"
-                className="primary"
-                disabled={busy}
-                onClick={disable}
-              >
-                {busy ? "处理中…" : "关闭手机通知"}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="primary"
-                disabled={busy || !status.publicKey}
-                onClick={enable}
-              >
-                {busy ? "处理中…" : "开启手机通知"}
-              </button>
-            )}
-            {(status.subscriptions || 0) > 0 && (
-              <button
-                type="button"
-                className="link"
-                disabled={busy}
-                onClick={sendTest}
-              >
-                发送测试通知
-              </button>
-            )}
-          </div>
-        )}
-      {message && <small role="status">{message}</small>}
+      {canConfigurePush &&
+        (subscription ? (
+          <button
+            type="button"
+            className="primary"
+            disabled={busy}
+            onClick={disable}
+          >
+            {busy ? "处理中…" : "关闭手机通知"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="primary"
+            disabled={busy || !status.publicKey}
+            onClick={enable}
+          >
+            {busy ? "处理中…" : "开启手机通知"}
+          </button>
+        ))}
       <small>iPhone 需 iOS 16.4+ 并添加到主屏幕。</small>
+      {canConfigurePush && (status.subscriptions || 0) > 0 && (
+        <button
+          type="button"
+          className="primary push-test"
+          disabled={busy}
+          onClick={sendTest}
+        >
+          发送测试通知
+        </button>
+      )}
+      {message && <small role="status">{message}</small>}
     </div>
   );
 }
