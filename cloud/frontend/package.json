@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "vite build && node scripts/stamp-sw.mjs",
-    "test": "node --test scripts/stamp-sw.test.mjs",
+    "test": "node --test scripts/*.test.mjs",
     "dev": "vite --host 127.0.0.1"
   },
   "dependencies": {

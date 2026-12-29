@@ -12,6 +12,7 @@ files = [
     ".dockerignore",
     "requirements.txt",
     "backend/main.py",
+    "backend/notifications.py",
     "backend/relay.py",
     "backend/observation.py",
     "frontend/package.json",

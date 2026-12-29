@@ -1,12 +1,19 @@
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from pywebpush import WebPushException
 
 from backend.main import create_app
 
 OWNER, DEVICE = "o" * 40, "d" * 40
 AUTH = {"Authorization": "Bearer " + DEVICE}
+TEST_VAPID = "J8AM4-TDZ8XU76MRDGwdTSz0SZdnuHRxiZttMrRbG60"
+PUSH_SUBSCRIPTION = {
+    "endpoint": "https://web.push.apple.com/test-subscription",
+    "keys": {"p256dh": "p" * 87, "auth": "a" * 22},
+}
 
 
 def sample(t, **changes):
@@ -40,6 +47,33 @@ def client(tmp_path):
     app = create_app(False, f"sqlite:///{tmp_path}/test.db", OWNER, DEVICE)
     with TestClient(app, base_url="https://testserver") as c:
         yield c
+
+
+@pytest.fixture
+def push_client(tmp_path):
+    app = create_app(
+        False,
+        f"sqlite:///{tmp_path}/push.db",
+        OWNER,
+        DEVICE,
+        vapid_private_key=TEST_VAPID,
+        vapid_subject="mailto:owner@example.com",
+    )
+    with TestClient(app, base_url="https://testserver") as c:
+        yield c
+
+
+def recording_push_sender(calls, fail_status=None):
+    def send(vapid, subject, subscription, event):
+        calls.append((subscription, event))
+        if fail_status is not None:
+            raise WebPushException(
+                "simulated push failure",
+                response=SimpleNamespace(status_code=fail_status),
+            )
+        return None
+
+    return send
 
 
 def test_auth(client):
@@ -1012,7 +1046,7 @@ def test_maintenance_levels_and_alert_nodes(client):
     assert view["maintenance"]["remainingKm"] == 500
     assert view["maintenance"]["level"] == "warn"
     notices = maintenance_alerts(view)
-    assert len(notices) == 2 and "500" in notices[-1]["message"]
+    assert len(notices) == 2 and any("500" in n["message"] for n in notices)
 
     snap(now - 200, 21501)
     view = client.get("/api/dashboard").json()
@@ -1026,7 +1060,7 @@ def test_maintenance_levels_and_alert_nodes(client):
     assert view["maintenance"]["level"] == "low"
     assert view["maintenance"]["due"] is True
     notices = maintenance_alerts(view)
-    assert len(notices) == 3 and "到期" in notices[-1]["message"]
+    assert len(notices) == 3 and any("到期" in n["message"] for n in notices)
     assert len(maintenance_alerts(client.get("/api/dashboard").json())) == 3
 
     # A new maintenance setting starts a fresh reminder cycle.
@@ -1458,3 +1492,213 @@ def test_probe_batch_rebases_unsynced_boot_relative_clock(client):
     view = client.get("/api/dashboard").json()
     assert view["history"][0]["captured"] - view["history"][1]["captured"] == 30
     assert 0 <= view["now"] - view["history"][0]["captured"] <= 3
+
+
+def test_push_endpoints_require_login_and_vapid(client):
+    assert client.get("/api/push/status").status_code == 401
+    assert client.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).status_code == 401
+    assert client.post("/api/push/test").status_code == 401
+    assert client.post("/api/session", json={"key": OWNER}).is_success
+    assert client.get("/api/push/status").json() == {
+        "configured": False,
+        "publicKey": None,
+        "subscriptions": 0,
+    }
+    assert client.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).status_code == 503
+    assert client.post("/api/push/test").status_code == 503
+
+
+def test_push_subscription_validation_and_test_notification(push_client, monkeypatch):
+    from backend.notifications import application_server_key, load_vapid
+
+    assert push_client.post("/api/session", json={"key": OWNER}).is_success
+    status = push_client.get("/api/push/status").json()
+    assert status["configured"] is True
+    assert status["subscriptions"] == 0
+    assert status["publicKey"] == application_server_key(load_vapid(TEST_VAPID))
+
+    for endpoint in (
+        "https://example.com/push",
+        "http://web.push.apple.com/push",
+        "https://user@web.push.apple.com/push",
+        "https://web.push.apple.com:444/push",
+    ):
+        bad = {**PUSH_SUBSCRIPTION, "endpoint": endpoint}
+        assert push_client.post("/api/push/subscribe", json=bad).status_code == 422
+    bad_keys = {
+        **PUSH_SUBSCRIPTION,
+        "keys": {"p256dh": "short", "auth": "short"},
+    }
+    assert push_client.post("/api/push/subscribe", json=bad_keys).status_code == 422
+    assert push_client.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).json() == {
+        "ok": True,
+        "subscriptions": 1,
+    }
+    assert push_client.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).json() == {
+        "ok": True,
+        "subscriptions": 1,
+    }
+
+    calls = []
+    monkeypatch.setattr(
+        "backend.main.send_web_push", recording_push_sender(calls)
+    )
+    result = push_client.post("/api/push/test")
+    assert result.status_code == 200 and result.json()["sent"] == 1
+    assert len(calls) == 1
+    assert calls[0][0]["endpoint"] == PUSH_SUBSCRIPTION["endpoint"]
+    assert "测试通知" in calls[0][1]["message"]
+
+    assert push_client.post(
+        "/api/push/unsubscribe", json={"endpoint": PUSH_SUBSCRIPTION["endpoint"]}
+    ).is_success
+    assert push_client.get("/api/push/status").json()["subscriptions"] == 0
+    assert push_client.post("/api/push/test").status_code == 409
+    # Unsubscribe is idempotent.
+    assert push_client.post(
+        "/api/push/unsubscribe", json={"endpoint": PUSH_SUBSCRIPTION["endpoint"]}
+    ).is_success
+
+
+def test_push_alert_events_deduplicate_and_do_not_replay_history(
+    push_client, monkeypatch
+):
+    assert push_client.post("/api/session", json={"key": OWNER}).is_success
+    assert push_client.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).is_success
+    calls = []
+    monkeypatch.setattr(
+        "backend.main.send_web_push", recording_push_sender(calls)
+    )
+    base = int(time.time()) - 120
+    tires = {"fl": 2.4, "fr": 2.4, "rl": 2.4, "rr": 2.4}
+
+    def send(captured, **changes):
+        values = dict(parked=True, fuelPct=30, tires=tires)
+        values.update(changes)
+        payload = sample(captured, **values)
+        response = push_client.post("/api/snapshots", json=payload, headers=AUTH)
+        assert response.status_code == 200
+
+    send(base, windowsOpen=True)
+    assert [event["key"] for _, event in calls] == [f"open:{base}"]
+    assert calls[0][1]["message"] == "停车时车窗未关"
+    # Still open on the next snapshot: no repeated notification.
+    send(base + 10, windowsOpen=True)
+    assert len(calls) == 1
+    # Closing is not pushed.
+    send(base + 20, windowsOpen=False)
+    assert len(calls) == 1
+    # Fuel and one tire crossing thresholds produce one event each.
+    send(
+        base + 30,
+        windowsOpen=False,
+        fuelPct=15,
+        tires={**tires, "fl": 1.9},
+    )
+    messages = [event["message"] for _, event in calls]
+    assert messages[1:] == ["油量偏低（15%）", "左前胎压偏低（1.9 bar）"]
+    # Staying low is not a new crossing.
+    send(
+        base + 40,
+        windowsOpen=False,
+        fuelPct=14,
+        tires={**tires, "fl": 1.8},
+    )
+    assert len(calls) == 3
+
+    # A newly subscribed device receives only future reminders, never history.
+    other = {
+        **PUSH_SUBSCRIPTION,
+        "endpoint": "https://web.push.apple.com/second-phone",
+    }
+    assert push_client.post("/api/push/subscribe", json=other).is_success
+    assert len(calls) == 3
+    send(base + 50, windowsOpen=True, fuelPct=14, tires={**tires, "fl": 1.8})
+    assert len(calls) == 5  # one new opening event delivered to two devices
+    assert calls[-1][1]["key"] == f"open:{base + 50}"
+    assert {call[0]["endpoint"] for call in calls[-2:]} == {
+        PUSH_SUBSCRIPTION["endpoint"],
+        other["endpoint"],
+    }
+
+
+def test_push_maintenance_alert_fires_without_dashboard(push_client, monkeypatch):
+    assert push_client.post("/api/session", json={"key": OWNER}).is_success
+    assert push_client.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).is_success
+    calls = []
+    monkeypatch.setattr(
+        "backend.main.send_web_push", recording_push_sender(calls)
+    )
+    now = int(time.time())
+    payload = sample(now - 30, odoKm=20000, fuelPct=50)
+    assert push_client.post("/api/snapshots", json=payload, headers=AUTH).is_success
+    assert calls == []
+    assert push_client.post(
+        "/api/maintenance", json={"lastOdoKm": 10000, "intervalKm": 12000}
+    ).is_success
+    assert len(calls) == 1
+    event = calls[0][1]
+    assert event["kind"] == "maintenance" and "2000" in event["message"]
+    # Opening the dashboard (or saving unchanged settings) must not duplicate it.
+    push_client.get("/api/dashboard")
+    push_client.get("/api/dashboard")
+    assert push_client.post(
+        "/api/maintenance", json={"lastOdoKm": 10000, "intervalKm": 12000}
+    ).is_success
+    assert len(calls) == 1
+
+
+def test_push_gone_subscription_is_removed(push_client, monkeypatch):
+    assert push_client.post("/api/session", json={"key": OWNER}).is_success
+    assert push_client.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).is_success
+    calls = []
+    monkeypatch.setattr(
+        "backend.main.send_web_push", recording_push_sender(calls, fail_status=410)
+    )
+    now = int(time.time())
+    payload = sample(now, parked=True, windowsOpen=True, fuelPct=30)
+    assert push_client.post("/api/snapshots", json=payload, headers=AUTH).is_success
+    assert len(calls) == 1
+    assert push_client.get("/api/push/status").json()["subscriptions"] == 0
+
+
+def test_push_upgrade_backfill_skips_existing_history(tmp_path, monkeypatch):
+    import sqlite3
+
+    db = tmp_path / "upgrade.db"
+
+    def configured_app():
+        return create_app(
+            False,
+            f"sqlite:///{db}",
+            OWNER,
+            DEVICE,
+            vapid_private_key=TEST_VAPID,
+            vapid_subject="mailto:owner@example.com",
+        )
+
+    base = int(time.time()) - 200
+    calls = []
+    monkeypatch.setattr(
+        "backend.main.send_web_push", recording_push_sender(calls)
+    )
+    with TestClient(configured_app(), base_url="https://testserver") as c:
+        assert c.post("/api/session", json={"key": OWNER}).is_success
+        assert c.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).is_success
+        first = sample(base, parked=True, windowsOpen=True, fuelPct=30)
+        assert c.post("/api/snapshots", json=first, headers=AUTH).is_success
+        assert len(calls) == 1
+    # Simulate an existing deployment that predates the push_events table.
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM push_events")
+    calls.clear()
+    with TestClient(configured_app(), base_url="https://testserver") as c:
+        assert c.post("/api/session", json={"key": OWNER}).is_success
+        still_open = sample(base + 60, parked=True, windowsOpen=True, fuelPct=30)
+        assert c.post("/api/snapshots", json=still_open, headers=AUTH).is_success
+        assert calls == []
+        closed = sample(base + 120, parked=True, windowsOpen=False, fuelPct=30)
+        assert c.post("/api/snapshots", json=closed, headers=AUTH).is_success
+        reopened = sample(base + 180, parked=True, windowsOpen=True, fuelPct=30)
+        assert c.post("/api/snapshots", json=reopened, headers=AUTH).is_success
+        assert [event["key"] for _, event in calls] == [f"open:{base + 180}"]
