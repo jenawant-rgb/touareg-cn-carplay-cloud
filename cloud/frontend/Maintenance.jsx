@@ -488,14 +488,14 @@ export function MaintenanceForm({
       setMessage("请输入有效的保养里程。");
       return;
     }
-    if (!selected.length) {
-      setMessage("至少选择一项保养项目。");
-      return;
-    }
     const customItems = custom
       .split(/[、,，;\n]/)
       .map((value) => value.trim())
       .filter(Boolean);
+    if (!selected.length && !customItems.length) {
+      setMessage("至少选择一项保养项目，或填写其他项目。");
+      return;
+    }
     setBusy(true);
     setMessage("");
     try {
