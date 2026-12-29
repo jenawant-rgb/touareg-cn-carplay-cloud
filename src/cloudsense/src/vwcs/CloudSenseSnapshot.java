@@ -83,6 +83,14 @@ final class CloudSenseSnapshot {
             Double v = numd(tank.get("tankLevelValue"));
             if (v != null && v.doubleValue() >= 0.0 && v.doubleValue() <= 100.0) fuel = v;
         }
+        ConsumptionReading currentConsumption = readConsumption(
+            services, "updateBCCurrentConsumption1");
+        ConsumptionReading shortTermAvgConsumption = readConsumption(
+            services, "updateBCShortTermAverageConsumption1");
+        ConsumptionReading cycleAvgConsumption = readConsumption(
+            services, "updateBCCycleAverageConsumption1");
+        ConsumptionReading longTermAvgConsumption = readConsumption(
+            services, "updateBCLongTermAverageConsumption1");
         HashMap cr = asMap(callbackValue(services, "DSICarKombi", "updateBCTotalCurrentRange"));
         if (cr != null && stateOk(cr, "distanceValueState")) {
             Double v = numd(cr.get("distanceValue"));
@@ -169,7 +177,9 @@ final class CloudSenseSnapshot {
         boolean lockKnown = locked != null;
         boolean dashValid = speed != null || fuel != null || range != null || odo != null
             || cabin != null || outside != null || oil != null || hasTire(tires)
-            || parked != null;
+            || parked != null || currentConsumption != null
+            || shortTermAvgConsumption != null || cycleAvgConsumption != null
+            || longTermAvgConsumption != null;
 
         StringBuffer b = new StringBuffer(1024);
         b.append("{\"ts\":").append(System.currentTimeMillis());
@@ -191,6 +201,14 @@ final class CloudSenseSnapshot {
         b.append(",\"locked\":").append(boolOrNull(locked));
         b.append(",\"parked\":").append(boolOrNull(parked));
         b.append(",\"fuelPct\":").append(numOrNull(fuel));
+        b.append(",\"currentConsumption\":").append(consumptionValue(currentConsumption));
+        b.append(",\"currentConsumptionUnit\":").append(consumptionUnit(currentConsumption));
+        b.append(",\"shortTermAvgConsumption\":").append(consumptionValue(shortTermAvgConsumption));
+        b.append(",\"shortTermAvgConsumptionUnit\":").append(consumptionUnit(shortTermAvgConsumption));
+        b.append(",\"cycleAvgConsumption\":").append(consumptionValue(cycleAvgConsumption));
+        b.append(",\"cycleAvgConsumptionUnit\":").append(consumptionUnit(cycleAvgConsumption));
+        b.append(",\"longTermAvgConsumption\":").append(consumptionValue(longTermAvgConsumption));
+        b.append(",\"longTermAvgConsumptionUnit\":").append(consumptionUnit(longTermAvgConsumption));
         b.append(",\"rangeKm\":").append(numOrNull(range));
         b.append(",\"odoKm\":").append(numOrNull(odo));
         b.append(",\"speedKmh\":").append(numOrNull(speed));
@@ -296,6 +314,43 @@ final class CloudSenseSnapshot {
         Number n = num(v.get(primary));
         if (n == null && !"state".equals(primary)) n = num(v.get("state"));
         return n == null || n.intValue() == 1;
+    }
+
+    private static final class ConsumptionReading {
+        final double value;
+        final int unit;
+
+        ConsumptionReading(double value, int unit) {
+            this.value = value;
+            this.unit = unit;
+        }
+    }
+
+    /**
+     * CarBCConsumption is valid only while DSI state=1. Values are kept in the
+     * vehicle's current display unit; the cloud only derives trip consumption
+     * from unit code 0 (L/100km), so no lossy conversion happens here.
+     */
+    private static ConsumptionReading readConsumption(HashMap services, String method) {
+        HashMap c = asMap(callbackValue(services, "DSICarKombi", method));
+        if (c == null || !stateOk(c, "state")) return null;
+        Double v = numd(c.get("consumptionValue"));
+        Number u = num(c.get("consumptionUnit"));
+        if (v == null || u == null) return null;
+        double value = v.doubleValue();
+        int unit = u.intValue();
+        if (Double.isNaN(value) || Double.isInfinite(value)) return null;
+        // 3277.0 / 32770 are the documented invalid sentinels on this head unit.
+        if (value < 0.0 || value >= 3276.0 || unit < 0 || unit > 255) return null;
+        return new ConsumptionReading(value, unit);
+    }
+
+    private static String consumptionValue(ConsumptionReading c) {
+        return c == null ? "null" : new Double(c.value).toString();
+    }
+
+    private static String consumptionUnit(ConsumptionReading c) {
+        return c == null ? "null" : new Integer(c.unit).toString();
     }
 
     private static Double readTemp(Object o) {

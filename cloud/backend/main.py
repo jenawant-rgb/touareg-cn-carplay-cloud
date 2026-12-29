@@ -438,6 +438,14 @@ class Snapshot(BaseModel):
     locked: StrictBool | None = None
     parked: StrictBool | None = None
     fuelPct: float | None = None
+    currentConsumption: float | None = None
+    currentConsumptionUnit: int | None = None
+    shortTermAvgConsumption: float | None = None
+    shortTermAvgConsumptionUnit: int | None = None
+    cycleAvgConsumption: float | None = None
+    cycleAvgConsumptionUnit: int | None = None
+    longTermAvgConsumption: float | None = None
+    longTermAvgConsumptionUnit: int | None = None
     rangeKm: float | None = None
     odoKm: float | None = None
     speedKmh: float | None = None
@@ -473,6 +481,17 @@ class Snapshot(BaseModel):
             "speedKmh": (0, 350),
         }.items():
             data[k] = valid(getattr(self, k), *bounds)
+        for prefix in ("current", "shortTermAvg", "cycleAvg", "longTermAvg"):
+            value = valid(getattr(self, prefix + "Consumption"), 0, 1000)
+            unit = getattr(self, prefix + "ConsumptionUnit")
+            if (
+                value is not None
+                and isinstance(unit, int)
+                and not isinstance(unit, bool)
+                and 0 <= unit <= 255
+            ):
+                data[prefix + "Consumption"] = value
+                data[prefix + "ConsumptionUnit"] = unit
         if data["speedKmh"] is None or (data["parked"] and data["speedKmh"] > 0):
             data["parked"] = None
         if self.airOpeningsKnown and self.doors is not None:
@@ -583,12 +602,35 @@ def trip_metrics(segment, tank_capacity=TANK_CAPACITY_L):
         fuel_used_pct = round(fuel_start - fuel_end, 1)
     fuel_used_l = None
     l100 = None
+    avg_source = None
+    fuel_used_source = None
     if fuel_used_pct is not None and 0 < fuel_used_pct <= 30:
         fuel_used_l = round(fuel_used_pct / 100 * tank_capacity, 1)
+        fuel_used_source = "fuel_level"
         if km >= 5:
             candidate = round(fuel_used_l / km * 100, 1)
             if 1 <= candidate <= 50:
                 l100 = candidate
+                avg_source = "fuel_level"
+    if l100 is None:
+        # The tank percentage is an integer step (0.9 L on a 90 L tank), so a
+        # short drive often leaves it unchanged. The car's "since start"
+        # average is an independent onboard measurement measured in L/100km.
+        # Keep it as an explicitly labelled fallback, never as a tank reading.
+        onboard = None
+        for row in reversed(segment):
+            value = _number(row["data"].get("shortTermAvgConsumption"))
+            if value is None:
+                continue
+            unit = _number(row["data"].get("shortTermAvgConsumptionUnit"))
+            if unit == 0 and 1 <= value <= 50:
+                onboard = round(value, 1)
+            break
+        if onboard is not None and km >= 1:
+            l100 = onboard
+            fuel_used_l = round(onboard * km / 100, 1)
+            avg_source = "onboard_short_term"
+            fuel_used_source = "onboard_short_term"
 
     def numbers(key):
         return [v for v in (x.get(key) for x in data) if _number(v) is not None]
@@ -644,7 +686,9 @@ def trip_metrics(segment, tank_capacity=TANK_CAPACITY_L):
         fuelEndPct=fuel_end,
         fuelUsedPct=fuel_used_pct,
         fuelUsedL=fuel_used_l,
+        fuelUsedLSource=fuel_used_source,
         avgL100=l100,
+        avgL100Source=avg_source,
         rangeStartKm=_number(first["data"].get("rangeKm")),
         rangeEndKm=_number(last["data"].get("rangeKm")),
         outsideMinC=(min(outside) if outside else None),
