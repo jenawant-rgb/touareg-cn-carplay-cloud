@@ -1,11 +1,14 @@
 import React, { useMemo, useState } from "react";
 import {
+  BookOpen,
   CalendarDays,
   ChevronDown,
   ChevronUp,
   CircleAlert,
   Clock3,
   Gauge,
+  History,
+  ListChecks,
   Plus,
   Trash2,
   TriangleAlert,
@@ -126,7 +129,10 @@ function SpecList({ specs }) {
   if (!specs?.length) return null;
   return (
     <div className="maintenance-specs">
-      <h3>原厂参数</h3>
+      <h3>
+        <BookOpen size={18} aria-hidden="true" />
+        原厂参数
+      </h3>
       {specs.map((spec) => {
         const details = [spec.capacity, spec.spec]
           .filter((value) => value && value !== "—")
@@ -265,7 +271,10 @@ export function MaintenancePage({ data, open }) {
                 {statusText(next)}
               </span>
             </div>
-            <h3>{next.name}</h3>
+            <h3>
+              <Wrench size={18} aria-hidden="true" />
+              {next.name}
+            </h3>
             <p className="maintenance-big">
               {next.status === "overdue" ? "已超 " : "还剩 "}
               {nextRemaining(next)}
@@ -305,7 +314,10 @@ export function MaintenancePage({ data, open }) {
             <div className="maintenance-hero-top">
               <span>保养建议</span>
             </div>
-            <h3>暂时无法计算下次保养</h3>
+            <h3>
+              <Wrench size={18} aria-hidden="true" />
+              暂时无法计算下次保养
+            </h3>
             <small>
               当前总里程未知，或还没有可计算的保养项目。先记录一次保养或等待车况上报。
             </small>
@@ -352,7 +364,10 @@ export function MaintenancePage({ data, open }) {
 
       <section>
         <div className="maintenance-section-head">
-          <h3>建议项目</h3>
+          <h3>
+            <ListChecks size={18} aria-hidden="true" />
+            建议项目
+          </h3>
           {data?.attentionCount > 0 && (
             <small>{data.attentionCount} 项待补录</small>
           )}
@@ -404,7 +419,10 @@ export function MaintenancePage({ data, open }) {
 
       <section>
         <div className="maintenance-section-head">
-          <h3>保养记录</h3>
+          <h3>
+            <History size={18} aria-hidden="true" />
+            保养记录
+          </h3>
           <small>{records.length} 条</small>
         </div>
         {records.length > 0 ? (

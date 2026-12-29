@@ -1475,10 +1475,14 @@ function Bars({ items, unit }) {
 
 function FuelAnalytics({ data, trips, analytics, latest }) {
   if (!data) return (
-    <section className="analysis">
-      <h2>用车分析</h2>
-      <div className="empty">正在分析…</div>
-    </section>
+    <div className="analysis-page">
+      <div className="analysis-head">
+        <h2>用车分析</h2>
+      </div>
+      <section className="analysis-card">
+        <div className="empty">正在分析…</div>
+      </section>
+    </div>
   );
   const events = data.events || [];
   const summary = data.summary || {};
@@ -1501,24 +1505,31 @@ function FuelAnalytics({ data, trips, analytics, latest }) {
   const tireDays = tire?.days || [];
   const tireCols = [["fl", "左前"], ["fr", "右前"], ["rl", "左后"], ["rr", "右后"]];
   return (
-    <section className="analysis">
-      <h2>用车分析</h2>
-      <small>根据车机上报的油量百分比、续航和里程估算；行车约 5 秒，停车通常约 15 秒（刚停车 3 分钟内约 5 秒），解锁/门窗动作会即时触发采集；油量 1% 分辨率，趋势仅供参考。</small>
-      <h3>
-        <CalendarDays size={18} aria-hidden="true" />
-        本周 <small>周一至现在 · 按当前累计数据</small>
-      </h3>
-      <div className="kpi-grid">
-        <div><small>本周里程</small><b>{(week?.km ?? 0).toFixed(1)}<em>km</em></b></div>
-        <div><small>本周平均油耗</small><b>{week?.avgL100 == null ? "—" : week.avgL100.toFixed(1)}<em>L/100km</em></b></div>
-        <div><small>按本周油耗估算续航</small><b>{week?.estimatedRangeKm == null ? "—" : week.estimatedRangeKm}<em>km</em></b></div>
-        <div><small>本周行程</small><b>{week?.tripCount ?? 0}<em>次</em></b></div>
+    <div className="analysis-page">
+      <div className="analysis-head">
+        <h2>用车分析</h2>
+        <small>根据车机上报的油量百分比、续航和里程估算；行车约 5 秒，停车通常约 15 秒（刚停车 3 分钟内约 5 秒），解锁/门窗动作会即时触发采集；油量 1% 分辨率，趋势仅供参考。</small>
       </div>
-      <h3>
-        <ChartColumn size={18} aria-hidden="true" />
-        近 7 个有记录日期的里程 <small>km</small>
-      </h3>
-      <Bars items={recentDays} unit="km" />
+      <section className="analysis-card">
+        <h3>
+          <CalendarDays size={18} aria-hidden="true" />
+          本周 <small>周一至现在 · 按当前累计数据</small>
+        </h3>
+        <div className="kpi-grid">
+          <div><small>本周里程</small><b>{(week?.km ?? 0).toFixed(1)}<em>km</em></b></div>
+          <div><small>本周平均油耗</small><b>{week?.avgL100 == null ? "—" : week.avgL100.toFixed(1)}<em>L/100km</em></b></div>
+          <div><small>按本周油耗估算续航</small><b>{week?.estimatedRangeKm == null ? "—" : week.estimatedRangeKm}<em>km</em></b></div>
+          <div><small>本周行程</small><b>{week?.tripCount ?? 0}<em>次</em></b></div>
+        </div>
+      </section>
+      <section className="analysis-card">
+        <h3>
+          <ChartColumn size={18} aria-hidden="true" />
+          近 7 个有记录日期的里程 <small>km</small>
+        </h3>
+        <Bars items={recentDays} unit="km" />
+      </section>
+      <section className="analysis-card">
       <h3>
         <Activity size={18} aria-hidden="true" />
         胎压趋势 <small>停车时日均值 · bar</small>
@@ -1562,6 +1573,8 @@ function FuelAnalytics({ data, trips, analytics, latest }) {
           <small>胎压取停车快照的日均值并参考车外温度；当前实车未提供有效轮胎温度，不能单独据此诊断慢漏气。</small>
         </>
       )}
+      </section>
+      <section className="analysis-card">
       <h3>
         <Fuel size={18} aria-hidden="true" />
         加油统计
@@ -1572,16 +1585,23 @@ function FuelAnalytics({ data, trips, analytics, latest }) {
         <div><small>平均油耗</small><b>{summary.avgL100 == null ? "—" : summary.avgL100.toFixed(1)}<em>L/100km</em></b></div>
         <div><small>上次加油后</small><b>{summary.sinceFillKm == null ? "—" : summary.sinceFillKm.toFixed(1)}<em>km</em></b></div>
       </div>
+      <small className="analysis-note">油箱容量按 {data.tankCapacityL} L 估算；加油量 = 油量百分比差 × 容量。</small>
+      </section>
+      <section className="analysis-card">
       <h3>
         <Droplet size={18} aria-hidden="true" />
         剩余油量变化
       </h3>
       <TrendChart label="剩余油量变化" values={series.map((x) => x.fuelPct)} unit="%" />
+      </section>
+      <section className="analysis-card">
       <h3>
         <Gauge size={18} aria-hidden="true" />
         表显续航变化
       </h3>
       <TrendChart label="表显续航变化" values={series.map((x) => x.rangeKm)} unit="km" color="#4779a8" />
+      </section>
+      <section className="analysis-card">
       <h3>
         <ChartLine size={18} aria-hidden="true" />
         每箱油平均油耗 <small>L/100km · 逐次加油</small>
@@ -1591,18 +1611,23 @@ function FuelAnalytics({ data, trips, analytics, latest }) {
       ) : (
         <div className="chart-empty">{events.length ? "需要至少两段加油记录才能算区间油耗" : "还没检测到加油记录。检测到油量与续航同时明显上升后会自动记一笔。"}</div>
       )}
+      </section>
+      <section className="analysis-card">
       <h3>
         <Fuel size={18} aria-hidden="true" />
         每次加油量 <small>升</small>
       </h3>
       <Bars items={fills} unit="L" />
+      </section>
+      <section className="analysis-card">
       <h3>
         <CalendarRange size={18} aria-hidden="true" />
         各月行驶里程 <small>km</small>
       </h3>
       <Bars items={monthly} unit="km" />
+      </section>
       {events.length > 0 && (
-        <>
+        <section className="analysis-card">
           <h3>
             <ClipboardList size={18} aria-hidden="true" />
             加油记录
@@ -1616,10 +1641,9 @@ function FuelAnalytics({ data, trips, analytics, latest }) {
               </p>
             ))}
           </div>
-        </>
+        </section>
       )}
-      <small>油箱容量按 {data.tankCapacityL} L 估算；加油量 = 油量百分比差 × 容量。</small>
-    </section>
+    </div>
   );
 }
 
