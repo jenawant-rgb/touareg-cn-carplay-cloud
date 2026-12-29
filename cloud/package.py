@@ -19,6 +19,7 @@ files = [
     "frontend/package-lock.json",
     "frontend/index.html",
     "frontend/main.jsx",
+    "frontend/Maintenance.jsx",
     "frontend/style.css",
     "frontend/Observation.jsx",
     "frontend/vite.config.js",

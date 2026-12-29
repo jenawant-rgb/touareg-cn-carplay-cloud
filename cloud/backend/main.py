@@ -1,12 +1,13 @@
 """Single-vehicle read-only cloud, with isolated loopback demonstration mode."""
 
 import asyncio
+import calendar
 import hashlib
 import json
 import os
 import secrets
 import time
-from datetime import date
+from datetime import date, timedelta
 from threading import Lock
 from typing import Literal
 from contextlib import asynccontextmanager
@@ -165,6 +166,19 @@ maintenance_alerts = Table(
     Column("message", String(200), nullable=False),
 )
 
+maintenance_records = Table(
+    "maintenance_records",
+    DB,
+    Column("id", Integer, primary_key=True),
+    Column("service_date", String(10), nullable=True),
+    Column("odo_km", Float, nullable=False),
+    Column("items", JSON, nullable=False),
+    Column("custom_items", JSON, nullable=False),
+    Column("note", String(500), nullable=False),
+    Column("created_at", BigInteger, nullable=False),
+    Column("updated_at", BigInteger, nullable=False),
+)
+
 push_subscriptions = Table(
     "push_subscriptions",
     DB,
@@ -279,6 +293,80 @@ def maintenance_alert_stage(remaining):
     if remaining <= 2000:
         return 1
     return 0
+
+
+MAINTENANCE_PROFILE = dict(
+    id="ea839_3_0t_8at",
+    label="3.0T EA839 · 8AT",
+    source="EA839-DCB 原厂保养手册（途虎 / 京东养车截图校准）",
+)
+MAINTENANCE_ITEMS = (
+    dict(id="oil_filter", name="机油 + 机油滤清器", group="常规", intervalKm=10000, intervalMonths=12, firstKm=8000, firstMonths=6, capacity="7.6 L", spec="0W-20 · VW 508 00"),
+    dict(id="air_filter", name="空气滤清器", group="滤芯", intervalKm=90000, intervalMonths=72, firstKm=90000, firstMonths=72),
+    dict(id="cabin_filter", name="空调滤清器", group="滤芯", intervalKm=20000, intervalMonths=24, firstKm=20000, firstMonths=24),
+    dict(id="fuel_filter", name="燃油滤清器", group="滤芯", intervalKm=60000, intervalMonths=None),
+    dict(id="spark_plugs", name="火花塞", group="点火", intervalKm=20000, intervalMonths=24, firstKm=20000, firstMonths=24, capacity="6 个"),
+    dict(id="brake_fluid", name="制动液", group="油液", intervalKm=30000, intervalMonths=24, firstKm=45000, firstMonths=36, capacity="重力 2 L / 压力机 4 L", spec="DOT 4"),
+    dict(id="transmission_fluid", name="自动变速箱油 + 滤网/垫片", group="油液", intervalKm=60000, intervalMonths=48, firstKm=60000, firstMonths=48, capacity="重力 6 L / 循环机 14 L", spec="G 060 162 A2"),
+    dict(id="coolant", name="冷却液", group="油液", intervalKm=30000, intervalMonths=24, firstKm=30000, firstMonths=24, capacity="8 L"),
+    dict(id="transfer_rear_diff", name="分动箱/中差 + 后差速器油", group="四驱", intervalKm=60000, intervalMonths=48, firstKm=60000, firstMonths=48),
+    dict(id="front_diff", name="前差速器油（可选）", group="四驱", intervalKm=100000, intervalMonths=None, optional=True),
+    dict(id="drive_belts", name="附件皮带（空调/发电机/套装）", group="皮带", intervalKm=60000, intervalMonths=None),
+)
+MAINTENANCE_ITEM_IDS = {item["id"] for item in MAINTENANCE_ITEMS}
+MAINTENANCE_SPECS = (
+    dict(id="engine_oil", name="发动机油", capacity="7.6 L", spec="0W-20 · VW 508 00"),
+    dict(id="coolant", name="防冻冷却液", capacity="8 L", spec=None),
+    dict(id="brake_fluid", name="制动液", capacity="重力 2 L / 压力机 4 L", spec="DOT 4"),
+    dict(id="refrigerant", name="空调制冷剂", capacity="700–710 g", spec="R-134a"),
+    dict(id="transmission_fluid", name="自动变速箱油", capacity="重力 6 L / 循环机 14 L", spec="G 060 162 A2"),
+    dict(id="spark_plugs", name="火花塞", capacity="6 个", spec=None),
+    dict(id="ignition_coils", name="点火线圈", capacity="6 个", spec=None, note="按状态检查/更换"),
+    dict(id="front_brake_pads", name="前刹车片", capacity="4 片", spec=None, note="按状态检查/更换"),
+    dict(id="rear_brake_pads", name="后刹车片", capacity="4 片", spec=None, note="按状态检查/更换"),
+    dict(id="front_brake_discs", name="刹车盘前", capacity="2 片", spec=None, note="按状态检查/更换"),
+    dict(id="rear_brake_discs", name="刹车盘后", capacity="2 片", spec=None, note="按状态检查/更换"),
+    dict(id="rear_diff_oil", name="后差速器油", capacity="1.6 L", spec=None),
+)
+
+
+def add_months(value, months):
+    index = value.year * 12 + value.month - 1 + months
+    year, month = divmod(index, 12)
+    month += 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def maintenance_today(now=None):
+    return date.fromisoformat(local_day(int(now or time.time())))
+
+
+def maintenance_item_alert_stage(item):
+    remaining_km = item.get("remainingKm")
+    remaining_days = item.get("remainingDays")
+    if (remaining_km is not None and remaining_km <= 0) or (
+        remaining_days is not None and remaining_days <= 0
+    ):
+        return 3
+    if (remaining_km is not None and remaining_km <= 500) or (
+        remaining_days is not None and remaining_days <= 7
+    ):
+        return 2
+    if (remaining_km is not None and remaining_km <= 2000) or (
+        remaining_days is not None and remaining_days <= 30
+    ):
+        return 1
+    return 0
+
+
+def maintenance_cycle_key(item):
+    return "{}:{}:{}:{}".format(
+        item.get("id"),
+        item.get("lastRecordId") or 0,
+        item.get("nextOdoKm"),
+        item.get("nextDate"),
+    )
 
 
 def push_endpoint_allowed(endpoint):
@@ -396,6 +484,15 @@ class Maintenance(BaseModel):
     model_config = ConfigDict(extra="forbid")
     lastOdoKm: float = Field(ge=0, le=9_999_999)
     intervalKm: float = Field(ge=1000, le=50000)
+
+
+class MaintenanceRecordIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    serviceDate: str | None = Field(default=None, max_length=10)
+    odoKm: float = Field(ge=0, le=9_999_999)
+    items: list[str] = Field(min_length=1, max_length=20)
+    customItems: list[str] = Field(default_factory=list, max_length=10)
+    note: str = Field(default="", max_length=500)
 
 
 class PushKeys(BaseModel):
@@ -878,6 +975,10 @@ def create_app(
             conn.execute(delete(settings).where(settings.c.key == name))
             conn.execute(settings.insert().values(key=name, value=str(value)))
 
+    def delete_setting(name):
+        with engine.begin() as conn:
+            conn.execute(delete(settings).where(settings.c.key == name))
+
     def trip_recording_enabled():
         return str(read_setting("trip_recording_enabled", "0")).lower() in (
             "1",
@@ -1006,6 +1107,9 @@ def create_app(
         if demo and read_setting("trip_recording_enabled") is None:
             write_setting("trip_recording_enabled", "1")
             write_setting("trip_recording_since", 0)
+        migrate_legacy_maintenance()
+        if demo:
+            seed_demo_maintenance()
         backfill_push_events()
         yield
         live_clients.clear()
@@ -1206,7 +1310,114 @@ def create_app(
         if not unchanged:
             write_setting("service_alert_stage", 0)
         new_events = []
-        event = record_maintenance_alert(maintenance_payload(recent_rows()))
+        event = record_maintenance_event(recent_rows())
+        if event is not None:
+            new_events = queue_new_push_events([event])
+        if new_events and vapid is not None:
+            background_tasks.add_task(dispatch_push_events, new_events)
+        notify_live()
+        return {"ok": True}
+
+    def validate_maintenance_record_payload(payload):
+        item_ids = list(dict.fromkeys(payload.items))
+        if not item_ids or any(item_id not in MAINTENANCE_ITEM_IDS for item_id in item_ids):
+            raise HTTPException(422, "Unknown maintenance item")
+        custom_items = []
+        for raw in payload.customItems:
+            cleaned = raw.strip()
+            if not cleaned:
+                continue
+            if len(cleaned) > 80:
+                raise HTTPException(422, "Custom maintenance item is too long")
+            custom_items.append(cleaned)
+        note = payload.note.strip()
+        if len(note) > 500:
+            raise HTTPException(422, "Maintenance note is too long")
+        service_date = payload.serviceDate
+        if service_date == "":
+            service_date = None
+        if service_date is not None:
+            try:
+                parsed = date.fromisoformat(service_date)
+            except (TypeError, ValueError):
+                raise HTTPException(422, "Invalid service date") from None
+            if parsed > maintenance_today():
+                raise HTTPException(422, "Service date cannot be in the future")
+            service_date = parsed.isoformat()
+        return dict(
+            service_date=service_date,
+            odo_km=round(payload.odoKm, 1),
+            items=item_ids,
+            custom_items=custom_items,
+            note=note,
+        )
+
+    @app.get("/api/maintenance/records", dependencies=[Depends(viewer)])
+    def list_maintenance_records():
+        return {"records": get_maintenance_records()}
+
+    @app.post("/api/maintenance/records", dependencies=[Depends(viewer)])
+    def create_maintenance_record(
+        payload: MaintenanceRecordIn, background_tasks: BackgroundTasks
+    ):
+        record = validate_maintenance_record_payload(payload)
+        record_id = insert_maintenance_record(**record)
+        new_events = []
+        event = record_maintenance_event(recent_rows())
+        if event is not None:
+            new_events = queue_new_push_events([event])
+        if new_events and vapid is not None:
+            background_tasks.add_task(dispatch_push_events, new_events)
+        notify_live()
+        return {"ok": True, "id": record_id}
+
+    @app.put("/api/maintenance/records/{record_id}", dependencies=[Depends(viewer)])
+    def update_maintenance_record(
+        record_id: int,
+        payload: MaintenanceRecordIn,
+        background_tasks: BackgroundTasks,
+    ):
+        record = validate_maintenance_record_payload(payload)
+        with engine.begin() as conn:
+            result = conn.execute(
+                update(maintenance_records)
+                .where(maintenance_records.c.id == record_id)
+                .values(
+                    service_date=record["service_date"],
+                    odo_km=record["odo_km"],
+                    items=record["items"],
+                    custom_items=record["custom_items"],
+                    note=record["note"],
+                    updated_at=int(time.time()),
+                )
+            )
+        if not result.rowcount:
+            raise HTTPException(404, "Maintenance record not found")
+        new_events = []
+        event = record_maintenance_event(recent_rows())
+        if event is not None:
+            new_events = queue_new_push_events([event])
+        if new_events and vapid is not None:
+            background_tasks.add_task(dispatch_push_events, new_events)
+        notify_live()
+        return {"ok": True}
+
+    @app.delete(
+        "/api/maintenance/records/{record_id}", dependencies=[Depends(viewer)]
+    )
+    def delete_maintenance_record(
+        record_id: int, background_tasks: BackgroundTasks
+    ):
+        with engine.begin() as conn:
+            result = conn.execute(
+                delete(maintenance_records).where(
+                    maintenance_records.c.id == record_id
+                )
+            )
+        if not result.rowcount:
+            raise HTTPException(404, "Maintenance record not found")
+        new_events = []
+        event = record_maintenance_event(recent_rows())
         if event is not None:
             new_events = queue_new_push_events([event])
         if new_events and vapid is not None:
@@ -2030,7 +2241,239 @@ def create_app(
             save_recordable_trips(trips(rows, tank_capacity(), True), rows)
 
 
-    def maintenance_payload(rows):
+    def maintenance_plan_payload():
+        overrides = {}
+        raw = read_setting("maintenance_plan")
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and isinstance(parsed.get("overrides"), dict):
+                    overrides = parsed["overrides"]
+            except (TypeError, ValueError):
+                overrides = {}
+        items = []
+        for base in MAINTENANCE_ITEMS:
+            item = dict(base)
+            item["enabled"] = True
+            for key in ("firstKm", "firstMonths", "capacity", "spec"):
+                item.setdefault(key, None)
+            override = overrides.get(item["id"])
+            if isinstance(override, dict):
+                value = override.get("intervalKm")
+                if (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and 1000 <= value <= 500000
+                ):
+                    item["intervalKm"] = value
+                value = override.get("intervalMonths")
+                if (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and 1 <= value <= 240
+                ):
+                    item["intervalMonths"] = int(value)
+                if isinstance(override.get("enabled"), bool):
+                    item["enabled"] = override["enabled"]
+            items.append(item)
+        return dict(
+            profile=dict(MAINTENANCE_PROFILE),
+            items=items,
+            specs=[dict(spec) for spec in MAINTENANCE_SPECS],
+        )
+
+    def get_maintenance_records():
+        with engine.connect() as conn:
+            rows = conn.execute(select(maintenance_records)).mappings().all()
+        records = []
+        for row in rows:
+            raw_items = row["items"]
+            raw_custom = row["custom_items"]
+            records.append(
+                dict(
+                    id=row["id"],
+                    date=row["service_date"],
+                    odoKm=row["odo_km"],
+                    items=list(raw_items) if isinstance(raw_items, list) else [],
+                    customItems=list(raw_custom) if isinstance(raw_custom, list) else [],
+                    note=row["note"] or "",
+                    createdAt=row["created_at"],
+                    updatedAt=row["updated_at"],
+                )
+            )
+        records.sort(
+            key=lambda record: (
+                record["date"] is not None,
+                record["date"] or "",
+                record["odoKm"],
+                record["id"],
+            ),
+            reverse=True,
+        )
+        return records
+
+    def latest_item_record(records, item_id):
+        candidates = [
+            record
+            for record in records
+            if item_id in (record.get("items") or [])
+        ]
+        if not candidates:
+            return None
+        dated = [record for record in candidates if record.get("date")]
+        if dated:
+            return max(
+                dated,
+                key=lambda record: (record["date"], record["odoKm"], record["id"]),
+            )
+        return max(candidates, key=lambda record: (record["odoKm"], record["id"]))
+
+    def maintenance_records_payload(rows, records=None, plan=None, now=None):
+        now = int(now or time.time())
+        today = maintenance_today(now)
+        current = next(
+            (
+                _number(row["data"].get("odoKm"))
+                for row in rows
+                if _number(row["data"].get("odoKm")) is not None
+            ),
+            None,
+        )
+        plan = plan or maintenance_plan_payload()
+        records = records if records is not None else get_maintenance_records()
+        items = []
+        urgent = []
+        due_count = 0
+        soon_count = 0
+        unrecorded_count = 0
+        attention_count = 0
+        for base in plan["items"]:
+            item = dict(base)
+            last = latest_item_record(records, item["id"])
+            last_payload = None
+            remaining_km = None
+            remaining_days = None
+            next_odo = None
+            next_date = None
+            status = "unrecorded"
+            due_by = None
+            progress = 0.0
+            urgency = None
+            attention = False
+            if last is not None:
+                last_payload = dict(
+                    recordId=last["id"],
+                    date=last["date"],
+                    odoKm=last["odoKm"],
+                )
+                ratio_km = None
+                ratio_days = None
+                if item.get("intervalKm") and current is not None:
+                    next_odo = round(last["odoKm"] + item["intervalKm"], 1)
+                    remaining_km = round(next_odo - current, 1)
+                    ratio_km = (current - last["odoKm"]) / item["intervalKm"]
+                if item.get("intervalMonths") and last.get("date"):
+                    try:
+                        last_date = date.fromisoformat(last["date"])
+                    except (TypeError, ValueError):
+                        last_date = None
+                    if last_date is not None:
+                        months = int(item["intervalMonths"])
+                        next_date = add_months(last_date, months).isoformat()
+                        remaining_days = (
+                            date.fromisoformat(next_date) - today
+                        ).days
+                        ratio_days = (today - last_date).days / (months * 30.44)
+                if ratio_km is None and ratio_days is None:
+                    status = "unknown"
+                else:
+                    overdue = (
+                        remaining_km is not None and remaining_km <= 0
+                    ) or (
+                        remaining_days is not None and remaining_days <= 0
+                    )
+                    soon = (not overdue) and (
+                        (remaining_km is not None and remaining_km <= 2000)
+                        or (remaining_days is not None and remaining_days <= 30)
+                    )
+                    status = "overdue" if overdue else "soon" if soon else "ok"
+                    urgency = max(
+                        value
+                        for value in (ratio_km, ratio_days)
+                        if value is not None
+                    )
+                    progress = round(max(0.0, min(100.0, urgency * 100)), 1)
+                    remaining_ratios = []
+                    if remaining_km is not None and item.get("intervalKm"):
+                        remaining_ratios.append(
+                            ("km", remaining_km / item["intervalKm"])
+                        )
+                    if remaining_days is not None and item.get("intervalMonths"):
+                        remaining_ratios.append(
+                            (
+                                "date",
+                                remaining_days
+                                / (int(item["intervalMonths"]) * 30.44),
+                            )
+                        )
+                    if remaining_ratios:
+                        due_by = min(
+                            remaining_ratios, key=lambda pair: pair[1]
+                        )[0]
+            else:
+                unrecorded_count += 1
+                first_threshold = item.get("firstKm") or item.get("intervalKm")
+                attention = bool(
+                    first_threshold
+                    and current is not None
+                    and current >= first_threshold
+                )
+                if attention:
+                    attention_count += 1
+            item.update(
+                last=last_payload,
+                nextOdoKm=next_odo,
+                nextDate=next_date,
+                remainingKm=remaining_km,
+                remainingDays=remaining_days,
+                status=status,
+                dueBy=due_by,
+                progressPct=progress,
+                attention=attention,
+            )
+            items.append(item)
+            if item.get("enabled"):
+                if status == "overdue":
+                    due_count += 1
+                elif status == "soon":
+                    soon_count += 1
+                if urgency is not None:
+                    urgent.append((urgency, item))
+        next_item = max(urgent, key=lambda pair: pair[0])[1] if urgent else None
+        due_count = sum(
+            1 for item in items if item.get("enabled") and item["status"] == "overdue"
+        )
+        soon_count = sum(
+            1 for item in items if item.get("enabled") and item["status"] == "soon"
+        )
+        level = "low" if due_count else "warn" if soon_count else "ok"
+        return dict(
+            currentOdoKm=current,
+            today=today.isoformat(),
+            profile=plan["profile"],
+            specs=plan.get("specs", []),
+            records=records,
+            items=items,
+            next=next_item,
+            dueCount=due_count,
+            soonCount=soon_count,
+            unrecordedCount=unrecorded_count,
+            attentionCount=attention_count,
+            hasRecords=bool(records),
+            level=level,
+        )
+
+    def maintenance_legacy_payload(rows):
         current = next(
             (
                 _number(row["data"].get("odoKm"))
@@ -2073,6 +2516,21 @@ def create_app(
             soon=(level == "warn"),
             level=level,
         )
+
+    def maintenance_payload(rows, now=None):
+        legacy = maintenance_legacy_payload(rows)
+        plan = maintenance_plan_payload()
+        records = get_maintenance_records()
+        current = maintenance_records_payload(rows, records, plan, now)
+        merged = dict(legacy)
+        merged.update(current)
+        if current["hasRecords"]:
+            merged["level"] = current["level"]
+            merged["due"] = current["dueCount"] > 0
+            merged["soon"] = current["soonCount"] > 0
+        else:
+            merged["level"] = legacy.get("level")
+        return merged
 
     def record_maintenance_alert(maintenance):
         remaining = maintenance.get("remainingKm")
@@ -2121,6 +2579,188 @@ def create_app(
             title="保养提醒",
             message=message,
         )
+
+    def record_maintenance_record_alert(maintenance):
+        item = maintenance.get("next")
+        if not item:
+            return None
+        stage = maintenance_item_alert_stage(item)
+        cycle = maintenance_cycle_key(item)
+        name = item.get("name") or "保养项目"
+        due_by = item.get("dueBy")
+        remaining_km = item.get("remainingKm")
+        remaining_days = item.get("remainingDays")
+        if due_by == "date" and remaining_days is not None:
+            unit, value = "天", remaining_days
+        elif remaining_km is not None:
+            unit, value = "km", remaining_km
+        elif remaining_days is not None:
+            unit, value = "天", remaining_days
+        else:
+            return None
+        if stage == 3 and value == 0:
+            message = f"{name}已到期，请尽快安排保养"
+        elif stage == 3:
+            message = f"{name}已超期 {abs(value):.0f} {unit}，请尽快安排保养"
+        elif stage == 2:
+            message = f"距下次保养只剩 {abs(value):.0f} {unit}（{name}），请尽快安排"
+        else:
+            message = f"距下次保养还剩 {abs(value):.0f} {unit}（{name}）"
+        with maintenance_lock, engine.begin() as conn:
+            raw = conn.scalar(
+                select(settings.c.value).where(
+                    settings.c.key == "maintenance_record_alert_state"
+                )
+            )
+            try:
+                state = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                state = {}
+            previous_stage = 0
+            if isinstance(state, dict) and state.get("cycle") == cycle:
+                try:
+                    previous_stage = int(state.get("stage") or 0)
+                except (TypeError, ValueError):
+                    previous_stage = 0
+            if stage <= previous_stage:
+                return None
+            alert_time = int(time.time())
+            result = conn.execute(
+                maintenance_alerts.insert().values(
+                    time=alert_time, message=message
+                )
+            )
+            alert_id = result.inserted_primary_key[0]
+            conn.execute(
+                delete(settings).where(
+                    settings.c.key == "maintenance_record_alert_state"
+                )
+            )
+            conn.execute(
+                settings.insert().values(
+                    key="maintenance_record_alert_state",
+                    value=json.dumps(
+                        {"cycle": cycle, "stage": stage},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+        return dict(
+            key=f"maintenance:{alert_id}",
+            time=alert_time,
+            kind="maintenance",
+            title="保养提醒",
+            message=message,
+        )
+
+    def record_maintenance_event(rows):
+        maintenance = maintenance_payload(rows)
+        if maintenance.get("hasRecords"):
+            return record_maintenance_record_alert(maintenance)
+        return record_maintenance_alert(maintenance)
+
+    def insert_maintenance_record(service_date, odo_km, items, custom_items, note):
+        now = int(time.time())
+        with engine.begin() as conn:
+            result = conn.execute(
+                maintenance_records.insert().values(
+                    service_date=service_date,
+                    odo_km=round(float(odo_km), 1),
+                    items=list(items),
+                    custom_items=list(custom_items),
+                    note=str(note or "")[:500],
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            return result.inserted_primary_key[0]
+
+    def migrate_legacy_maintenance():
+        last_raw = read_setting("service_last_odo_km")
+        if last_raw is None:
+            return
+        with engine.connect() as conn:
+            count = conn.scalar(
+                select(func.count()).select_from(maintenance_records)
+            ) or 0
+        if count > 0:
+            return
+        try:
+            last = float(last_raw)
+        except (TypeError, ValueError):
+            last = None
+        try:
+            legacy_stage = int(read_setting("service_alert_stage") or 0)
+        except (TypeError, ValueError):
+            legacy_stage = 0
+        if last is not None:
+            try:
+                interval = float(read_setting("service_interval_km", 10000))
+                if not 1000 <= interval <= 50000:
+                    interval = 10000
+            except (TypeError, ValueError):
+                interval = 10000
+            plan = dict(
+                version=1,
+                profile=MAINTENANCE_PROFILE["id"],
+                overrides={},
+            )
+            if interval != 10000:
+                plan["overrides"]["oil_filter"] = {"intervalKm": interval}
+            write_setting(
+                "maintenance_plan",
+                json.dumps(plan, ensure_ascii=False, separators=(",", ":")),
+            )
+            insert_maintenance_record(
+                None,
+                last,
+                ["oil_filter"],
+                [],
+                "由旧版保养设置迁移",
+            )
+        for key in (
+            "service_last_odo_km",
+            "service_interval_km",
+            "service_alert_stage",
+        ):
+            delete_setting(key)
+        maintenance = maintenance_payload(recent_rows())
+        if maintenance.get("next"):
+            write_setting(
+                "maintenance_record_alert_state",
+                json.dumps(
+                    {
+                        "cycle": maintenance_cycle_key(maintenance["next"]),
+                        "stage": legacy_stage,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
+
+    def seed_demo_maintenance():
+        with engine.connect() as conn:
+            count = conn.scalar(
+                select(func.count()).select_from(maintenance_records)
+            ) or 0
+        if count:
+            return
+        today = maintenance_today()
+        samples = (
+            (760, 48000, ["oil_filter", "air_filter"], "演示数据：常规保养"),
+            (740, 50000, ["brake_fluid"], "演示数据：制动液"),
+            (190, 54000, ["oil_filter", "spark_plugs"], "演示数据：机油、火花塞"),
+            (25, 57500, ["oil_filter", "cabin_filter"], "演示数据：近期保养"),
+        )
+        for days, odo, items, note in samples:
+            insert_maintenance_record(
+                (today - timedelta(days=days)).isoformat(),
+                odo,
+                items,
+                [],
+                note,
+            )
 
     def maintenance_push_events():
         with engine.connect() as conn:
@@ -2236,7 +2876,7 @@ def create_app(
     def process_snapshot_change(rows, background_tasks):
         refresh_analytics(rows)
         events = snapshot_alert_events(rows)
-        maintenance_event = record_maintenance_alert(maintenance_payload(rows))
+        maintenance_event = record_maintenance_event(rows)
         if maintenance_event is not None:
             events.append(maintenance_event)
         queued = queue_new_push_events(events)
