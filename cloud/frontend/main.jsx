@@ -41,12 +41,14 @@ import {
   Trash2,
 } from "lucide-react";
 import "./style.css";
+import { MaintenanceForm, MaintenancePage } from "./Maintenance.jsx";
 
 const tabs = [
-  [CarFront, "车况"],
-  [Route, "行程"],
-  [ChartColumn, "用车"],
-  [Settings2, "设置"],
+  [CarFront, "车况", "status"],
+  [Route, "行程", "trips"],
+  [ChartColumn, "用车", "fuel"],
+  [Wrench, "保养", "maintenance"],
+  [Settings2, "设置", "settings"],
 ];
 const sensors = {
   doorsOpen: ["车门", DoorOpen],
@@ -721,7 +723,7 @@ function Sources({ row }) {
   );
 }
 
-function Status({ row, now, parking, open, stale, controls, reload, amap, maintenance, parkingHistory, tripEnabled, parkingMissing, onDeleteParking }) {
+function Status({ row, now, parking, open, stale, controls, reload, amap, maintenance, parkingHistory, tripEnabled, parkingMissing, onDeleteParking, onOpenMaintenance }) {
   const d = row?.data ?? EMPTY,
     captured = row?.captured ?? null,
     delta = captured == null ? null : now - captured,
@@ -773,13 +775,36 @@ function Status({ row, now, parking, open, stale, controls, reload, amap, mainte
             </>
           )}
         </div>
-        {maintenance?.lastOdoKm != null && maintenance.remainingKm != null && (
+        {maintenance?.next ? (
+          <button
+            type="button"
+            className={"service-note " + maintenanceTone(maintenance)}
+            onClick={onOpenMaintenance}
+          >
+            <span>
+              {maintenance.next.status === "overdue" ? "保养已超期" : "距下次保养"}
+            </span>
+            <b>
+              {maintenance.next.dueBy === "date" &&
+              maintenance.next.remainingDays != null
+                ? Math.abs(maintenance.next.remainingDays) + " 天"
+                : maintenance.next.remainingKm != null
+                  ? Math.abs(maintenance.next.remainingKm).toLocaleString("zh-CN") +
+                    " km"
+                  : "—"}
+            </b>
+            <small>
+              {maintenance.next.name}
+              <ChevronRight size={15} aria-hidden="true" />
+            </small>
+          </button>
+        ) : maintenance?.lastOdoKm != null && maintenance.remainingKm != null ? (
           <div className={"service-note " + maintenanceTone(maintenance)}>
             <span>{maintenance.due ? "保养已超期" : "距下次保养"}</span>
             <b>{Math.abs(maintenance.remainingKm)} km</b>
             <small>下次 {Math.round(maintenance.nextOdoKm)} km</small>
           </div>
-        )}
+        ) : null}
       </section>
       <div className="detail">
         {left.length > 0 && (
@@ -1696,76 +1721,6 @@ function TankCapacityForm({ value, reload }) {
     </form>
   );
 }
-function MaintenanceForm({ data, reload }) {
-  const [last, setLast] = useState(data?.lastOdoKm ?? "");
-  const [interval, setInterval] = useState(data?.intervalKm ?? 10000);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  useEffect(() => {
-    setLast(data?.lastOdoKm ?? "");
-    setInterval(data?.intervalKm ?? 10000);
-  }, [data?.lastOdoKm, data?.intervalKm]);
-  async function submit(e) {
-    e.preventDefault();
-    const a = Number(last), b = Number(interval);
-    if (last === "" || !Number.isFinite(a) || a < 0) {
-      setMessage("请输入上次保养时的总里程。");
-      return;
-    }
-    if (!Number.isFinite(b) || b < 1000 || b > 50000) {
-      setMessage("保养间隔请输入 1000–50000 km。");
-      return;
-    }
-    setBusy(true);
-    setMessage("");
-    try {
-      await api("maintenance", "POST", { lastOdoKm: a, intervalKm: b });
-      await reload();
-      setMessage("保养里程已保存。");
-    } catch {
-      setMessage("保存失败，请稍后重试。");
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <form className="password-form maintenance-form" onSubmit={submit}>
-      <h3>
-        <Wrench size={18} aria-hidden="true" />
-        保养里程
-      </h3>
-      {data?.currentOdoKm != null && (
-        <small>当前总里程：{data.currentOdoKm.toFixed(1)} km</small>
-      )}
-      <label>
-        上次保养时总里程（km）
-        <input type="number" min={0} step={1} value={last} onChange={(e) => setLast(e.target.value)} required />
-      </label>
-      <label>
-        保养间隔（km）
-        <input type="number" min={1000} max={50000} step={500} value={interval} onChange={(e) => setInterval(e.target.value)} required />
-      </label>
-      {data?.currentOdoKm != null && (
-        <button type="button" className="link" onClick={() => setLast(data.currentOdoKm)}>
-          使用当前总里程作为上次保养里程
-        </button>
-      )}
-      {data?.remainingKm != null && (
-        <p className={"maintenance-result " + maintenanceTone(data)}>
-          {data.due ? "已超出保养里程 " : "距下次保养还差 "}
-          <b>{Math.abs(data.remainingKm)} km</b>
-          {data.nextOdoKm != null ? " · 下次 " + Math.round(data.nextOdoKm) + " km" : ""}
-        </p>
-      )}
-      <button className="primary" type="submit" disabled={busy}>
-        {busy ? "正在保存…" : "保存保养设置"}
-      </button>
-      {message && <small role="status">{message}</small>}
-      <small>按当前总里程与这里填写的上次保养里程计算；到达提醒节点会出现在用车提醒中，并推送到已开启的手机通知。</small>
-    </form>
-  );
-}
-
 function pushRegistration() {
   return navigator.serviceWorker.getRegistration().then((existing) => {
     if (existing) return existing;
@@ -2007,7 +1962,7 @@ const reasons = {
 };
 function App() {
   const [state, set] = useState(),
-    [tab, go] = useState(0),
+    [tab, go] = useState("status"),
     [detail, show] = useState(),
     [busy, spin] = useState(false),
     [fail, error] = useState(false);
@@ -2127,14 +2082,14 @@ function App() {
   }, [detail]);
   useEffect(() => {
     if (state && !state.tripRecording?.enabled) {
-      if (tab === 1) go(0);
+      if (tab === "trips") go("status");
       if (detail?.kind === "trip") show(null);
     }
   }, [state?.tripRecording?.enabled, tab, detail]);
   const tripEnabled = Boolean(state?.tripRecording?.enabled);
-  const nav = (i) => {
-    if (i === 1 && !tripEnabled) return;
-    go(i);
+  const nav = (key) => {
+    if (key === "trips" && !tripEnabled) return;
+    go(key);
     show(null);
     window.scrollTo(0, 0);
   };
@@ -2154,7 +2109,7 @@ function App() {
       await api("session", "DELETE");
       set(null);
       show(null);
-      go(0);
+      go("status");
     } catch {
       error(true);
     }
@@ -2174,7 +2129,7 @@ function App() {
           <img width="34" src="/icon.svg" alt="大众 VW 标志" />
           <strong>云·途锐</strong>
           {state?.demo && (
-            <button className="demo" onClick={() => nav(3)}>
+            <button className="demo" onClick={() => nav("settings")}>
               模拟数据
             </button>
           )}
@@ -2212,14 +2167,14 @@ function App() {
         {!state && !fail && <section>正在读取车辆状态…</section>}
         {state && (
           <>
-          {tab === 0 && relay?.failure && !fail && (
+          {tab === "status" && relay?.failure && !fail && (
             <div className="notice" role="status">
               <CloudOff size={20} />
               <span>{contacted ? reasons[relay.failure.reason] : "近期未收到采集端消息"}。
                 {row ? "下方为历史快照。" : "等待首次有效快照。"}</span>
             </div>
           )}
-          {tab === 0 &&
+          {tab === "status" &&
             <div className="overview">
               <Status
                 row={row}
@@ -2235,15 +2190,16 @@ function App() {
                 parkingMissing={state.parkingMissing}
                 tripEnabled={tripEnabled}
                 onDeleteParking={deleteParkingPlace}
+                onOpenMaintenance={() => nav("maintenance")}
               />
             </div>}
-          {tab === 1 && tripEnabled && state.freshness === "stale" && row?.data?.parked !== true && (
+          {tab === "trips" && tripEnabled && state.freshness === "stale" && row?.data?.parked !== true && (
             <div className="notice" role="status">
               <CloudOff size={20} />
               <span>最近一条快照是行驶中，之后没有新数据，可能离线；补传成功后会重新拼出完整行程。</span>
             </div>
           )}
-          {tab === 1 && tripEnabled && (
+          {tab === "trips" && tripEnabled && (
             <Records
               items={state.trips}
               mode="trips"
@@ -2251,15 +2207,17 @@ function App() {
               onDelete={deleteTrip}
             />
           )}
-          {tab === 2 && <FuelAnalytics data={state.fuel} trips={state.trips} analytics={state.analytics} latest={row?.data} />}
-          {tab === 3 && (
+          {tab === "fuel" && <FuelAnalytics data={state.fuel} trips={state.trips} analytics={state.analytics} latest={row?.data} />}
+          {tab === "maintenance" && (
+            <MaintenancePage data={state.maintenance} open={show} />
+          )}
+          {tab === "settings" && (
             <section className="settings-page">
               <h2>云·途锐设置</h2>
               <TripRecordingToggle enabled={tripEnabled} reload={reload} />
               {!state.demo && (
                 <>
                   <TankCapacityForm value={state.fuel?.tankCapacityL} reload={reload} />
-                  <MaintenanceForm data={state.maintenance} reload={reload} />
                   <PushNotificationSettings />
                   <PasswordForm />
                   <PasskeySettings />
@@ -2285,7 +2243,7 @@ function App() {
                       key={k}
                       onClick={async () => {
                         await reload(k);
-                        nav(0);
+                        nav("status");
                       }}
                     >
                       {t}
@@ -2307,18 +2265,18 @@ function App() {
             </section>
           )}
           <nav aria-label="云·途锐导航">
-            {tabs.map(([Icon, t], i) => {
-              const disabled = i === 1 && !tripEnabled;
+            {tabs.map(([Icon, label, key]) => {
+              const disabled = key === "trips" && !tripEnabled;
               return (
                 <button
-                  aria-current={tab === i ? "page" : undefined}
-                  key={t}
+                  aria-current={tab === key ? "page" : undefined}
+                  key={key}
                   disabled={disabled}
                   title={disabled ? "请先在设置中开启行程记录" : undefined}
-                  onClick={() => nav(i)}
+                  onClick={() => nav(key)}
                 >
                   <Icon size={22} />
-                  {t}
+                  {label}
                 </button>
               );
             })}
@@ -2336,6 +2294,16 @@ function App() {
               <Records mode="history" items={state.history} open={show} />
             ) : detail === "alerts" ? (
               <Records mode="alerts" items={state.alerts} />
+            ) : detail?.kind === "maintenance-form" ? (
+              <MaintenanceForm
+                key={detail.record?.id ?? (detail.baseline ? "baseline" : "new")}
+                data={state.maintenance}
+                record={detail.record}
+                baseline={detail.baseline}
+                api={api}
+                reload={reload}
+                close={() => show(null)}
+              />
             ) : detail?.kind === "trip" ? (
               <TripDetail trip={detail} amap={state.amap} onDelete={deleteTrip} />
             ) : (

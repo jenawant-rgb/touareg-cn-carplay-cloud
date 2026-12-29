@@ -1,11 +1,12 @@
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from pywebpush import WebPushException
 
-from backend.main import create_app
+from backend.main import create_app, maintenance_today
 
 OWNER, DEVICE = "o" * 40, "d" * 40
 AUTH = {"Authorization": "Bearer " + DEVICE}
@@ -1174,6 +1175,234 @@ def test_maintenance_levels_and_alert_nodes(client):
         "/api/maintenance", json={"lastOdoKm": 22000, "intervalKm": 12000}
     ).is_success
     assert len(maintenance_alerts(client.get("/api/dashboard").json())) == 4
+
+
+def test_maintenance_records_suggestions_and_crud(client):
+    now = int(time.time())
+    today = maintenance_today(now)
+    assert client.post("/api/session", json={"key": OWNER}).is_success
+    assert client.post(
+        "/api/snapshots",
+        json=sample(now - 10, odoKm=20000, fuelPct=50),
+        headers=AUTH,
+    ).is_success
+    maintenance = client.get("/api/dashboard").json()["maintenance"]
+    assert maintenance["records"] == []
+    assert maintenance["hasRecords"] is False
+    assert maintenance["next"] is None
+    assert maintenance["today"] == today.isoformat()
+    assert maintenance["currentOdoKm"] == 20000
+    assert len(maintenance["items"]) == 11
+    assert "oil_filter" in {item["id"] for item in maintenance["items"]}
+
+    created = client.post(
+        "/api/maintenance/records",
+        json={
+            "serviceDate": today.isoformat(),
+            "odoKm": 15000,
+            "items": ["oil_filter", "spark_plugs"],
+            "customItems": ["雨刮片"],
+            "note": "首保",
+        },
+    )
+    assert created.is_success
+    record_id = created.json()["id"]
+    maintenance = client.get("/api/dashboard").json()["maintenance"]
+    assert maintenance["hasRecords"] is True
+    assert len(maintenance["records"]) == 1
+    record = maintenance["records"][0]
+    assert record["date"] == today.isoformat()
+    assert record["odoKm"] == 15000
+    assert record["items"] == ["oil_filter", "spark_plugs"]
+    assert record["customItems"] == ["雨刮片"]
+    assert record["note"] == "首保"
+    oil = next(item for item in maintenance["items"] if item["id"] == "oil_filter")
+    assert oil["last"]["recordId"] == record_id
+    assert oil["nextOdoKm"] == 25000
+    assert oil["remainingKm"] == 5000
+    assert oil["status"] == "ok"
+    assert maintenance["next"]["id"] == "oil_filter"
+    spark = next(item for item in maintenance["items"] if item["id"] == "spark_plugs")
+    assert spark["nextOdoKm"] == 35000
+    assert spark["remainingKm"] == 15000
+
+    brake_date = (today - timedelta(days=740)).isoformat()
+    brake = client.post(
+        "/api/maintenance/records",
+        json={
+            "serviceDate": brake_date,
+            "odoKm": 10000,
+            "items": ["brake_fluid"],
+        },
+    )
+    assert brake.is_success
+    maintenance = client.get("/api/dashboard").json()["maintenance"]
+    brake_item = next(item for item in maintenance["items"] if item["id"] == "brake_fluid")
+    assert brake_item["status"] == "overdue"
+    assert brake_item["remainingDays"] < 0
+    assert brake_item["nextDate"] is not None
+    assert maintenance["next"]["id"] == "brake_fluid"
+    assert maintenance["dueCount"] == 1
+    assert maintenance["level"] == "low"
+    # Newest service date first.
+    assert maintenance["records"][0]["id"] == record_id
+    assert len(client.get("/api/maintenance/records").json()["records"]) == 2
+
+    updated = client.put(
+        f"/api/maintenance/records/{record_id}",
+        json={
+            "serviceDate": today.isoformat(),
+            "odoKm": 20000,
+            "items": ["oil_filter"],
+            "customItems": [],
+            "note": "已更新",
+        },
+    )
+    assert updated.is_success
+    maintenance = client.get("/api/dashboard").json()["maintenance"]
+    oil = next(item for item in maintenance["items"] if item["id"] == "oil_filter")
+    assert oil["nextOdoKm"] == 30000
+    assert oil["remainingKm"] == 10000
+    assert oil["last"]["odoKm"] == 20000
+    assert maintenance["records"][0]["note"] == "已更新"
+
+    assert client.delete(f"/api/maintenance/records/{brake.json()['id']}").is_success
+    maintenance = client.get("/api/dashboard").json()["maintenance"]
+    brake_item = next(item for item in maintenance["items"] if item["id"] == "brake_fluid")
+    assert brake_item["status"] == "unrecorded"
+    assert brake_item["last"] is None
+    assert maintenance["dueCount"] == 0
+    assert maintenance["next"]["id"] == "oil_filter"
+    assert client.delete("/api/maintenance/records/999999").status_code == 404
+
+    future = (today + timedelta(days=1)).isoformat()
+    assert client.post(
+        "/api/maintenance/records",
+        json={"serviceDate": future, "odoKm": 20000, "items": ["oil_filter"]},
+    ).status_code == 422
+    assert client.post(
+        "/api/maintenance/records",
+        json={"serviceDate": today.isoformat(), "odoKm": 20000, "items": ["bogus"]},
+    ).status_code == 422
+    assert client.post(
+        "/api/maintenance/records",
+        json={"serviceDate": today.isoformat(), "odoKm": 20000, "items": []},
+    ).status_code == 422
+
+
+def test_maintenance_default_plan_matches_calibrated_screenshots(client):
+    assert client.post("/api/session", json={"key": OWNER}).is_success
+    maintenance = client.get("/api/dashboard").json()["maintenance"]
+    items = {item["id"]: item for item in maintenance["items"]}
+    expected = {
+        "oil_filter": (10000, 12, 8000, 6),
+        "air_filter": (90000, 72, 90000, 72),
+        "cabin_filter": (20000, 24, 20000, 24),
+        "spark_plugs": (20000, 24, 20000, 24),
+        "brake_fluid": (30000, 24, 45000, 36),
+        "transmission_fluid": (60000, 48, 60000, 48),
+        "coolant": (30000, 24, 30000, 24),
+        "transfer_rear_diff": (60000, 48, 60000, 48),
+        "drive_belts": (60000, None, None, None),
+    }
+    for item_id, values in expected.items():
+        item = items[item_id]
+        assert (
+            item["intervalKm"],
+            item["intervalMonths"],
+            item["firstKm"],
+            item["firstMonths"],
+        ) == values
+    assert items["oil_filter"]["capacity"] == "7.6 L"
+    assert items["oil_filter"]["spec"] == "0W-20 · VW 508 00"
+    assert items["brake_fluid"]["spec"] == "DOT 4"
+    specs = {spec["id"]: spec for spec in maintenance["specs"]}
+    assert specs["engine_oil"]["capacity"] == "7.6 L"
+    assert specs["coolant"]["capacity"] == "8 L"
+    assert specs["refrigerant"]["capacity"] == "700–710 g"
+    assert specs["transmission_fluid"]["spec"] == "G 060 162 A2"
+    assert specs["rear_diff_oil"]["capacity"] == "1.6 L"
+    assert maintenance["profile"]["source"].endswith("途虎 / 京东养车截图校准）")
+
+
+def test_maintenance_record_push_alert_and_cycle(push_client, monkeypatch):
+    assert push_client.post("/api/session", json={"key": OWNER}).is_success
+    assert push_client.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).is_success
+    calls = []
+    monkeypatch.setattr("backend.main.send_web_push", recording_push_sender(calls))
+    now = int(time.time())
+    today = maintenance_today(now).isoformat()
+    assert push_client.post(
+        "/api/snapshots",
+        json=sample(now - 30, odoKm=18000, fuelPct=50),
+        headers=AUTH,
+    ).is_success
+    assert calls == []
+    assert push_client.post(
+        "/api/maintenance/records",
+        json={"serviceDate": today, "odoKm": 10000, "items": ["oil_filter"]},
+    ).is_success
+    assert len(calls) == 1
+    event = calls[0][1]
+    assert event["kind"] == "maintenance"
+    assert "2000" in event["message"] and "机油" in event["message"]
+    push_client.get("/api/dashboard")
+    push_client.get("/api/dashboard")
+    assert len(calls) == 1
+    assert push_client.post(
+        "/api/snapshots",
+        json=sample(now - 20, odoKm=20000, fuelPct=50),
+        headers=AUTH,
+    ).is_success
+    assert len(calls) == 2
+    assert "机油" in calls[1][1]["message"]
+    assert push_client.post(
+        "/api/maintenance/records",
+        json={"serviceDate": today, "odoKm": 20000, "items": ["oil_filter"]},
+    ).is_success
+    assert len(calls) == 2
+    assert push_client.post(
+        "/api/snapshots",
+        json=sample(now - 10, odoKm=28000, fuelPct=50),
+        headers=AUTH,
+    ).is_success
+    assert len(calls) == 3
+
+
+def test_maintenance_legacy_settings_migrate_once(tmp_path):
+    url = f"sqlite:///{tmp_path}/migrate.db"
+    app = create_app(False, url, OWNER, DEVICE)
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.post("/api/session", json={"key": OWNER}).is_success
+        assert c.post(
+            "/api/snapshots",
+            json=sample(int(time.time()) - 10, odoKm=20000, fuelPct=50),
+            headers=AUTH,
+        ).is_success
+        assert c.post(
+            "/api/maintenance",
+            json={"lastOdoKm": 10000, "intervalKm": 5000},
+        ).is_success
+    app = create_app(False, url, OWNER, DEVICE)
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.post("/api/session", json={"key": OWNER}).is_success
+        maintenance = c.get("/api/dashboard").json()["maintenance"]
+        assert len(maintenance["records"]) == 1
+        record = maintenance["records"][0]
+        assert record["date"] is None
+        assert record["odoKm"] == 10000
+        assert record["items"] == ["oil_filter"]
+        assert "迁移" in record["note"]
+        oil = next(item for item in maintenance["items"] if item["id"] == "oil_filter")
+        assert oil["intervalKm"] == 5000
+        assert oil["nextOdoKm"] == 15000
+        assert maintenance["lastOdoKm"] is None
+        assert maintenance["dueCount"] == 1
+    app = create_app(False, url, OWNER, DEVICE)
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.post("/api/session", json={"key": OWNER}).is_success
+        maintenance = c.get("/api/dashboard").json()["maintenance"]
+        assert len(maintenance["records"]) == 1
 
 
 def test_parking_history_uses_persisted_trip_endpoints(client):
