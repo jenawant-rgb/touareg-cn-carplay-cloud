@@ -484,6 +484,26 @@ public final class VoiceClimateE2ETest {
             // 15.2 写入模拟行驶态 dash.state（D4 挡 48.5 km/h，含胎压/油量/三温）
             writeTextFile(tmpDash,
                 "n=10 spd=48.5 gm=4 gc=4 rpm=1650 oil=92 cool=90 gbt=76 cab=23.5 out=18 tank=68 rng=540 odo=41234.5 tpfl=2.5 tpfr=2.5 tprl=2.4 tprr=2.4 tpst=0\n");
+            writeTextFile(tmpDash,
+                "n=10 spd=48.5 gm=4 gc=4 rpm=1650 oil=92 cool=90 gbt=76 cab=23.5 out=18 tank=68 rng=540 odo=41234.5 tpfl=2.5 tpfr=2.5 tprl=2.4 tprr=2.4 tpst=0 cv=8.5 cu=0 ca=9.1 au=0 cr=8.7 cru=0 cl=9.3 clu=0\n");
+            String consumptionSnap = ext.formatFullSnapshotJson(ctrl, "test");
+            check("full snapshot passes through onboard consumption",
+                consumptionSnap.indexOf("\"currentConsumption\":8.5,\"currentConsumptionUnit\":0") >= 0
+                    && consumptionSnap.indexOf("\"shortTermAvgConsumption\":9.1,\"shortTermAvgConsumptionUnit\":0") >= 0
+                    && consumptionSnap.indexOf("\"cycleAvgConsumption\":8.7,\"cycleAvgConsumptionUnit\":0") >= 0
+                    && consumptionSnap.indexOf("\"longTermAvgConsumption\":9.3,\"longTermAvgConsumptionUnit\":0") >= 0,
+                consumptionSnap);
+            writeTextFile(tmpDash,
+                "n=11 spd=48.5 gm=4 gc=4 tank=68 cv=32770 cu=2 ca=3277.0 au=0 cr=8.7 cru=1 cl=9.3 clu=0\n");
+            String invalidConsumptionSnap = ext.formatFullSnapshotJson(ctrl, "test");
+            check("full snapshot rejects invalid consumption and keeps units",
+                invalidConsumptionSnap.indexOf("\"currentConsumption\":null") >= 0
+                    && invalidConsumptionSnap.indexOf("\"shortTermAvgConsumption\":null") >= 0
+                    && invalidConsumptionSnap.indexOf("\"cycleAvgConsumption\":8.7,\"cycleAvgConsumptionUnit\":1") >= 0
+                    && invalidConsumptionSnap.indexOf("\"longTermAvgConsumption\":9.3,\"longTermAvgConsumptionUnit\":0") >= 0,
+                invalidConsumptionSnap);
+            writeTextFile(tmpDash,
+                "n=10 spd=48.5 gm=4 gc=4 rpm=1650 oil=92 cool=90 gbt=76 cab=23.5 out=18 tank=68 rng=540 odo=41234.5 tpfl=2.5 tpfr=2.5 tprl=2.4 tprr=2.4 tpst=0\n");
 
             // 全句只读意图必须先于任何写入判断，包括前段指令、感受调温与后置否定。
             String[] readOnly = {

@@ -7,6 +7,10 @@
   原始 JSON 写到 `/tmp/cloudsense_probe.json`；`CloudSenseSnapshot.build()` 会把它
   映射为 `/tmp/cloudsense_snapshot.json`（与 `/snapshot` 同 schema，未确认字段为 null）。
   映射仍是 first-pass：用 Mock-DSI 样本跑通过，但没有实车确认。
+- 油耗补充：只读订阅 `updateBCCurrentConsumption1`、`updateBCShortTermAverageConsumption1`、
+  `updateBCCycleAverageConsumption1`、`updateBCLongTermAverageConsumption1`，快照保留
+  `*Consumption` 与原始单位码 `*ConsumptionUnit`。云端行程只在油量变化无法算出平均油耗时，
+  使用单位为 L/100km（单位码 0）的「自启动起平均油耗」，并明确标注来源。
 - 已有 `USB/未选模块/VW_CloudSense/Update` 安装脚本（OSGi slot 97），实车 bundle 97 已加载；
 - 仍是每 30s 临时全量体检（功能可用，但不是最终低开销订阅）；
 - 设计、页面验收字段和待确认的 lock 语义见 `docs/10-云·途锐.md`。
@@ -17,3 +21,5 @@
 离线回归：`test/vwcs/CloudSenseSnapshotTest.java` + `test/testdata/probe_all_vo_mock.json`
 （来自现有 VoiceClimate Mock-DSI E2E 运行，非实车数据）。期望：四轮胎压、
 门/窗/天窗、门锁、后备箱等字段被识别；车速/油量等 mock 未推送的值为 null。
+油耗回归：`test/vwcs/CloudSenseConsumptionTest.java` + `test/testdata/probe_consumption.json`，
+同时验证无效哨兵 3277.0 不会写入快照。

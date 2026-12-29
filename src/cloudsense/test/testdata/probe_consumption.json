@@ -1,0 +1,24 @@
+{
+  "services": {
+    "DSICarKombi": {
+      "callbacks": {
+        "updateBCCurrentConsumption1": {
+          "valid": 1,
+          "value": {"state": 1, "consumptionValue": 8.5, "consumptionUnit": 0}
+        },
+        "updateBCShortTermAverageConsumption1": {
+          "valid": 1,
+          "value": {"state": 1, "consumptionValue": 9.1, "consumptionUnit": 0}
+        },
+        "updateBCCycleAverageConsumption1": {
+          "valid": 1,
+          "value": {"state": 1, "consumptionValue": 8.7, "consumptionUnit": 0}
+        },
+        "updateBCLongTermAverageConsumption1": {
+          "valid": 1,
+          "value": {"state": 1, "consumptionValue": 9.3, "consumptionUnit": 0}
+        }
+      }
+    }
+  }
+}

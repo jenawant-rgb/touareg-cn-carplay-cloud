@@ -853,7 +853,9 @@ function Records({ items, open, mode, onDelete }) {
                 <small>
                   {Math.ceil((r.end - r.start) / 60)} 分钟
                   {r.avgSpeedKmh != null ? ` · 均速 ${r.avgSpeedKmh} km/h` : ""}
-                  {r.avgL100 != null ? ` · 约 ${r.avgL100} L/100km` : ""}
+                  {r.avgL100 != null
+                    ? ` · ${r.avgL100Source === "onboard_short_term" ? "车机" : "油量"}约 ${r.avgL100} L/100km`
+                    : ""}
                 </small>
               </div>
               <span className="trip-tail">
@@ -1036,8 +1038,22 @@ function TripDetail({ trip, amap, onDelete }) {
       <p>本次消耗 <b>{trip.fuelUsedL == null ? "—" : "约 " + trip.fuelUsedL + " L"}</b></p>
       <p>平均油耗 <b>{trip.avgL100 == null ? "—" : "约 " + trip.avgL100 + " L/100km"}</b></p>
       <p>表显续航 <b>{num(trip.rangeStartKm)} → {num(trip.rangeEndKm)} km</b></p>
+      {trip.avgL100Source === "onboard_short_term" && (
+        <small>来源：车机行车电脑「自启动起平均油耗」；本次消耗按该平均值 × 本次里程估算。若本次不是点火后的完整行程，可能包含同一次启动的其他路段。</small>
+      )}
+      {trip.avgL100Source === "fuel_level" && (
+        <small>来源：起止油量差估算，受 1% 油量分辨率和最短 5 km 里程限制。</small>
+      )}
       {trip.avgL100 == null && (
-        <small>本次里程不足 5 km，或油量/里程变化异常，不做 L/100km 推算。</small>
+        <small>
+          {trip.km < 1
+            ? "本次里程不足 1 km，不做 L/100km 推算。"
+            : trip.km < 5
+              ? "本次里程不足 5 km，且没有可用的车机平均油耗，不做可靠的 L/100km 换算。"
+              : trip.fuelStartPct != null && trip.fuelStartPct === trip.fuelEndPct
+                ? `起止油量均为 ${trip.fuelStartPct}%，且没有可用的车机平均油耗，无法计算本次油耗。`
+                : "缺少可用的车机平均油耗，或油量/里程变化异常，不做 L/100km 推算。"}
+        </small>
       )}
       <h3>温度与胎压</h3>
       <p>车外温度 <b>{num(trip.outsideMinC)} – {num(trip.outsideMaxC)} °C</b></p>

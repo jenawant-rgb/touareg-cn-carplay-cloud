@@ -822,7 +822,9 @@ def test_trip_details_include_speed_fuel_and_samples(client):
     assert t["avgSpeedKmh"] == 180.0
     assert t["fuelStartPct"] == 30 and t["fuelEndPct"] == 29
     assert t["fuelUsedPct"] == 1.0 and t["fuelUsedL"] == 0.9
+    assert t["fuelUsedLSource"] == "fuel_level"
     assert t["avgL100"] is None  # too short for a reliable L/100km estimate
+    assert t["avgL100Source"] is None
     assert t["outsideMinC"] == 11 and t["outsideMaxC"] == 12
     assert t["maxGapSec"] == 30
     assert t["idleSec"] == 30 and t["idlePct"] == 50.0
@@ -833,6 +835,100 @@ def test_trip_details_include_speed_fuel_and_samples(client):
     assert detail["position"]["lat"] == 37.03
     assert detail["track"][0]["lat"] == 37.0
     assert len(detail["track"]) == 4
+
+
+def test_trip_uses_onboard_short_term_average_when_tank_is_unchanged(client):
+    now = int(time.time())
+    c = client
+    assert c.post("/api/session", json={"key": OWNER}).is_success
+    enable_trip_recording(c)
+    posts = [
+        sample(now - 600, parked=True, speedKmh=0, odoKm=1000, fuelPct=33, rangeKm=220),
+        sample(now - 570, parked=False, speedKmh=30, odoKm=1000, fuelPct=33, rangeKm=218),
+        sample(now - 540, parked=False, speedKmh=45, odoKm=1004, fuelPct=33, rangeKm=215),
+        sample(now - 510, parked=True, speedKmh=0, odoKm=1007, fuelPct=33, rangeKm=210),
+    ]
+    for index, post in enumerate(posts):
+        post["snapshot"].update(
+            shortTermAvgConsumption=9.2 if index != 2 else 9.1,
+            shortTermAvgConsumptionUnit=0,
+        )
+        assert c.post("/api/snapshots", json=post, headers=AUTH).is_success
+
+    trip = c.get("/api/dashboard").json()["trips"][0]
+    assert trip["km"] == 7.0
+    assert trip["fuelUsedPct"] == 0.0
+    assert trip["avgL100"] == 9.2
+    assert trip["avgL100Source"] == "onboard_short_term"
+    assert trip["fuelUsedL"] == 0.6
+    assert trip["fuelUsedLSource"] == "onboard_short_term"
+    detail = c.get(f"/api/trip/{trip['start']}").json()
+    assert detail["avgL100Source"] == "onboard_short_term"
+
+
+def test_trip_onboard_fallback_needs_l100km_unit_and_short_tank_drop_is_replaced(client):
+    now = int(time.time())
+    c = client
+    assert c.post("/api/session", json={"key": OWNER}).is_success
+    enable_trip_recording(c)
+
+    def post_trip(start, end, odo_start, odo_end, fuel_start, fuel_end, unit):
+        times = [start, start + 30, start + 60, end]
+        odos = [odo_start, odo_start, odo_start + 0.5, odo_end]
+        fuels = [fuel_start, fuel_start, fuel_start, fuel_end]
+        for index, (at, odo, fuel) in enumerate(zip(times, odos, fuels)):
+            post = sample(
+                at,
+                parked=index in (0, 3),
+                speedKmh=0 if index in (0, 3) else 30,
+                odoKm=odo,
+                fuelPct=fuel,
+                shortTermAvgConsumption=8.5 if index == 3 else 8.4,
+                shortTermAvgConsumptionUnit=unit,
+            )
+            assert c.post("/api/snapshots", json=post, headers=AUTH).is_success
+
+    # km/L is a different scale and must not be interpreted as L/100km.
+    post_trip(now - 1200, now - 1110, 2000, 2007, 50, 50, 1)
+    # A 1 km trip can have a 1% tank drop, but not a reliable L/100km value.
+    post_trip(now - 600, now - 510, 1000, 1001, 34, 33, 0)
+
+    trips = c.get("/api/dashboard").json()["trips"]
+    wrong_unit = next(trip for trip in trips if trip["km"] == 7.0)
+    short_trip = next(trip for trip in trips if trip["km"] == 1.0)
+    assert wrong_unit["km"] == 7.0
+    assert wrong_unit["avgL100"] is None and wrong_unit["avgL100Source"] is None
+    assert short_trip["km"] == 1.0
+    assert short_trip["fuelUsedPct"] == 1.0
+    assert short_trip["avgL100"] == 8.5
+    assert short_trip["avgL100Source"] == "onboard_short_term"
+    assert short_trip["fuelUsedL"] == 0.1
+    assert short_trip["fuelUsedLSource"] == "onboard_short_term"
+
+
+def test_trip_prefers_tank_level_result_when_it_has_a_valid_average(client):
+    now = int(time.time())
+    c = client
+    assert c.post("/api/session", json={"key": OWNER}).is_success
+    enable_trip_recording(c)
+    posts = [
+        sample(now - 600, parked=True, speedKmh=0, odoKm=1000, fuelPct=30),
+        sample(now - 570, parked=False, speedKmh=30, odoKm=1000, fuelPct=30),
+        sample(now - 540, parked=False, speedKmh=45, odoKm=1005, fuelPct=30),
+        sample(now - 510, parked=True, speedKmh=0, odoKm=1010, fuelPct=29),
+    ]
+    for post in posts:
+        post["snapshot"].update(
+            shortTermAvgConsumption=12.3, shortTermAvgConsumptionUnit=0
+        )
+        assert c.post("/api/snapshots", json=post, headers=AUTH).is_success
+
+    trip = c.get("/api/dashboard").json()["trips"][0]
+    assert trip["km"] == 10.0
+    assert trip["avgL100"] == 9.0
+    assert trip["avgL100Source"] == "fuel_level"
+    assert trip["fuelUsedL"] == 0.9
+    assert trip["fuelUsedLSource"] == "fuel_level"
 
 
 def test_trip_endpoint_uses_last_valid_in_trip_position_when_park_has_no_gps(client):

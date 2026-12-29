@@ -1957,6 +1957,18 @@ final class VehicleExtController {
         int gearboxTempC = 0;
         boolean hasTank = false;
         int tankPct = 0;
+        boolean hasCurrentConsumption = false;
+        double currentConsumption = 0.0;
+        int currentConsumptionUnit = -1;
+        boolean hasShortTermAvgConsumption = false;
+        double shortTermAvgConsumption = 0.0;
+        int shortTermAvgConsumptionUnit = -1;
+        boolean hasCycleAvgConsumption = false;
+        double cycleAvgConsumption = 0.0;
+        int cycleAvgConsumptionUnit = -1;
+        boolean hasLongTermAvgConsumption = false;
+        double longTermAvgConsumption = 0.0;
+        int longTermAvgConsumptionUnit = -1;
         boolean hasRange = false;
         int rangeKm = 0;
         boolean hasOdo = false;
@@ -2003,6 +2015,10 @@ final class VehicleExtController {
 
         double wheelSpeed = -1.0;
         boolean speedSeen = false;
+        boolean currentConsumptionSeen = false;
+        boolean shortTermAvgConsumptionSeen = false;
+        boolean cycleAvgConsumptionSeen = false;
+        boolean longTermAvgConsumptionSeen = false;
         int pos = 0;
         int len = line.length();
         while (pos < len) {
@@ -2078,9 +2094,37 @@ final class VehicleExtController {
                 ds.tpWarn = parseIntSafe(v, 0);
             } else if ("t1b".equals(k)) {
                 ds.t100Best = parseDoubleSafe(v, 0.0); ds.hasT100 = true;
+            } else if ("cv".equals(k)) {
+                ds.currentConsumption = parseDoubleSafe(v, -1.0);
+                currentConsumptionSeen = ds.currentConsumption >= 0.0 && ds.currentConsumption < 3276.0;
+            } else if ("cu".equals(k)) {
+                ds.currentConsumptionUnit = parseIntSafe(v, -1);
+            } else if ("ca".equals(k)) {
+                ds.shortTermAvgConsumption = parseDoubleSafe(v, -1.0);
+                shortTermAvgConsumptionSeen = ds.shortTermAvgConsumption >= 0.0 && ds.shortTermAvgConsumption < 3276.0;
+            } else if ("au".equals(k)) {
+                ds.shortTermAvgConsumptionUnit = parseIntSafe(v, -1);
+            } else if ("cr".equals(k)) {
+                ds.cycleAvgConsumption = parseDoubleSafe(v, -1.0);
+                cycleAvgConsumptionSeen = ds.cycleAvgConsumption >= 0.0 && ds.cycleAvgConsumption < 3276.0;
+            } else if ("cru".equals(k)) {
+                ds.cycleAvgConsumptionUnit = parseIntSafe(v, -1);
+            } else if ("cl".equals(k)) {
+                ds.longTermAvgConsumption = parseDoubleSafe(v, -1.0);
+                longTermAvgConsumptionSeen = ds.longTermAvgConsumption >= 0.0 && ds.longTermAvgConsumption < 3276.0;
+            } else if ("clu".equals(k)) {
+                ds.longTermAvgConsumptionUnit = parseIntSafe(v, -1);
             }
         }
 
+        ds.hasCurrentConsumption = currentConsumptionSeen
+            && ds.currentConsumptionUnit >= 0 && ds.currentConsumptionUnit <= 255;
+        ds.hasShortTermAvgConsumption = shortTermAvgConsumptionSeen
+            && ds.shortTermAvgConsumptionUnit >= 0 && ds.shortTermAvgConsumptionUnit <= 255;
+        ds.hasCycleAvgConsumption = cycleAvgConsumptionSeen
+            && ds.cycleAvgConsumptionUnit >= 0 && ds.cycleAvgConsumptionUnit <= 255;
+        ds.hasLongTermAvgConsumption = longTermAvgConsumptionSeen
+            && ds.longTermAvgConsumptionUnit >= 0 && ds.longTermAvgConsumptionUnit <= 255;
         ds.gearLabel = formatGearLabel(ds.gearMode, ds.gearNum);
         // A wheel-speed reading can veto a stop, but cannot replace missing display speed.
         if (ds.hasSpeed && wheelSpeed > ds.speedKmh) ds.speedKmh = wheelSpeed;
@@ -2199,6 +2243,14 @@ final class VehicleExtController {
             sb.append(",\"rpm\":").append(ds.hasRpm ? ds.rpm : 0);
             sb.append(",\"odoKm\":").append(ds.hasOdo ? formatOneDecimal(ds.odoKm) : "null");
             sb.append(",\"fuelPct\":").append(ds.hasTank ? ds.tankPct : -1);
+            sb.append(",\"currentConsumption\":").append(ds.hasCurrentConsumption ? formatOneDecimal(ds.currentConsumption) : "null");
+            sb.append(",\"currentConsumptionUnit\":").append(ds.hasCurrentConsumption ? String.valueOf(ds.currentConsumptionUnit) : "null");
+            sb.append(",\"shortTermAvgConsumption\":").append(ds.hasShortTermAvgConsumption ? formatOneDecimal(ds.shortTermAvgConsumption) : "null");
+            sb.append(",\"shortTermAvgConsumptionUnit\":").append(ds.hasShortTermAvgConsumption ? String.valueOf(ds.shortTermAvgConsumptionUnit) : "null");
+            sb.append(",\"cycleAvgConsumption\":").append(ds.hasCycleAvgConsumption ? formatOneDecimal(ds.cycleAvgConsumption) : "null");
+            sb.append(",\"cycleAvgConsumptionUnit\":").append(ds.hasCycleAvgConsumption ? String.valueOf(ds.cycleAvgConsumptionUnit) : "null");
+            sb.append(",\"longTermAvgConsumption\":").append(ds.hasLongTermAvgConsumption ? formatOneDecimal(ds.longTermAvgConsumption) : "null");
+            sb.append(",\"longTermAvgConsumptionUnit\":").append(ds.hasLongTermAvgConsumption ? String.valueOf(ds.longTermAvgConsumptionUnit) : "null");
             sb.append(",\"rangeKm\":").append(ds.hasRange ? ds.rangeKm : -1);
             sb.append(",\"cabinTempC\":").append(ds.hasCabin ? formatOneDecimal(ds.cabinTempC) : "null");
             sb.append(",\"outsideTempC\":").append(ds.hasOutside ? formatOneDecimal(ds.outsideTempC) : "null");
