@@ -1288,6 +1288,23 @@ def test_maintenance_records_suggestions_and_crud(client):
         "/api/maintenance/records",
         json={"serviceDate": today.isoformat(), "odoKm": 20000, "items": []},
     ).status_code == 422
+    custom_only = client.post(
+        "/api/maintenance/records",
+        json={
+            "serviceDate": today.isoformat(),
+            "odoKm": 20000,
+            "items": [],
+            "customItems": ["蓄电池"],
+        },
+    )
+    assert custom_only.is_success
+    maintenance = client.get("/api/dashboard").json()["maintenance"]
+    custom_record = next(
+        record
+        for record in maintenance["records"]
+        if record["customItems"] == ["蓄电池"]
+    )
+    assert custom_record["items"] == []
 
 
 def test_maintenance_default_plan_matches_calibrated_screenshots(client):

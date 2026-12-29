@@ -490,7 +490,7 @@ class MaintenanceRecordIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     serviceDate: str | None = Field(default=None, max_length=10)
     odoKm: float = Field(ge=0, le=9_999_999)
-    items: list[str] = Field(min_length=1, max_length=20)
+    items: list[str] = Field(default_factory=list, max_length=20)
     customItems: list[str] = Field(default_factory=list, max_length=10)
     note: str = Field(default="", max_length=500)
 
@@ -1320,7 +1320,7 @@ def create_app(
 
     def validate_maintenance_record_payload(payload):
         item_ids = list(dict.fromkeys(payload.items))
-        if not item_ids or any(item_id not in MAINTENANCE_ITEM_IDS for item_id in item_ids):
+        if any(item_id not in MAINTENANCE_ITEM_IDS for item_id in item_ids):
             raise HTTPException(422, "Unknown maintenance item")
         custom_items = []
         for raw in payload.customItems:
@@ -1330,6 +1330,8 @@ def create_app(
             if len(cleaned) > 80:
                 raise HTTPException(422, "Custom maintenance item is too long")
             custom_items.append(cleaned)
+        if not item_ids and not custom_items:
+            raise HTTPException(422, "At least one maintenance item is required")
         note = payload.note.strip()
         if len(note) > 500:
             raise HTTPException(422, "Maintenance note is too long")
