@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
@@ -55,6 +55,7 @@ from webauthn.helpers.structs import (
 )
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .notifications import application_server_key, load_vapid, send_web_push
 from .observation import ParkingInterval, analyze
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,6 +165,32 @@ maintenance_alerts = Table(
     Column("message", String(200), nullable=False),
 )
 
+push_subscriptions = Table(
+    "push_subscriptions",
+    DB,
+    Column("endpoint", String(2048), primary_key=True),
+    Column("p256dh", String(200), nullable=False),
+    Column("auth", String(100), nullable=False),
+    Column("created", BigInteger, nullable=False),
+    Column("updated", BigInteger, nullable=False),
+    Column("last_success", BigInteger),
+    Column("last_failure", BigInteger),
+    Column("failures", Integer, nullable=False),
+)
+
+# One row per reminder already offered to the phone channel. Keeping the
+# delivered history separate from the dashboard keeps old snapshots from
+# flooding a newly subscribed phone after deployment.
+push_events = Table(
+    "push_events",
+    DB,
+    Column("key", String(120), primary_key=True),
+    Column("time", BigInteger, nullable=False),
+    Column("kind", String(20), nullable=False),
+    Column("message", String(300), nullable=False),
+    Column("created", BigInteger, nullable=False),
+)
+
 
 daily_stats = Table(
     "daily_stats",
@@ -206,6 +233,20 @@ DAY = 86400
 LOCAL_TZ_OFFSET = 8 * 3600
 TIRE_KEYS = ("fl", "fr", "rl", "rr")
 OPENINGS = ("doorsOpen", "windowsOpen", "roofOpen", "trunkOpen")
+OPENING_LABELS = {
+    "doorsOpen": "车门",
+    "windowsOpen": "车窗",
+    "roofOpen": "天窗",
+    "trunkOpen": "后备箱",
+}
+TIRE_LABELS = {"fl": "左前", "fr": "右前", "rl": "左后", "rr": "右后"}
+PUSH_ENDPOINT_HOSTS = (
+    "web.push.apple.com",
+    "fcm.googleapis.com",
+    "updates.push.services.mozilla.com",
+)
+PUSH_ENDPOINT_SUFFIXES = (".push.apple.com", ".notify.windows.com")
+MAX_PUSH_SUBSCRIPTIONS = 8
 
 
 def local_day(captured):
@@ -238,6 +279,85 @@ def maintenance_alert_stage(remaining):
     if remaining <= 2000:
         return 1
     return 0
+
+
+def push_endpoint_allowed(endpoint):
+    try:
+        parsed = urlparse(endpoint)
+        host = (parsed.hostname or "").lower()
+        valid = (
+            parsed.scheme == "https"
+            and parsed.port is None
+            and not parsed.username
+            and not parsed.password
+        )
+    except ValueError:
+        return False
+    return valid and (
+        host in PUSH_ENDPOINT_HOSTS
+        or any(host.endswith(suffix) for suffix in PUSH_ENDPOINT_SUFFIXES)
+    )
+
+
+def snapshot_alert_events(rows):
+    """Derive snapshot-based reminders once, in capture-time order."""
+    events = []
+    previous = set()
+    last_fuel = None
+    last_tires = {}
+    for row in reversed(rows):
+        data = row["data"]
+        captured = row["captured"]
+        opened = (
+            {key for key in OPENINGS if data[key] is True}
+            if data["parked"]
+            else set()
+        )
+        new_openings = opened - previous
+        if new_openings:
+            fields = sorted(new_openings)
+            events.append(
+                dict(
+                    key=f"open:{captured}",
+                    time=captured,
+                    kind="open",
+                    fields=fields,
+                    message="停车时"
+                    + "、".join(OPENING_LABELS[field] for field in fields)
+                    + "未关",
+                )
+            )
+        previous = opened
+        fuel = _number(data.get("fuelPct"))
+        if fuel is not None:
+            if last_fuel is not None and last_fuel >= 20 > fuel:
+                events.append(
+                    dict(
+                        key=f"fuel:{captured}",
+                        time=captured,
+                        kind="fuel",
+                        fields=[],
+                        message=f"油量偏低（{fuel:g}%）",
+                    )
+                )
+            last_fuel = fuel
+        for wheel in TIRE_KEYS:
+            value = _number((data.get("tires") or {}).get(wheel))
+            if value is None:
+                continue
+            old_value = last_tires.get(wheel)
+            if old_value is not None and old_value >= 2.0 > value:
+                events.append(
+                    dict(
+                        key=f"tire:{wheel}:{captured}",
+                        time=captured,
+                        kind="tire",
+                        fields=[],
+                        message=f"{TIRE_LABELS[wheel]}胎压偏低（{value:.1f} bar）",
+                    )
+                )
+            last_tires[wheel] = value
+    return events
 
 
 class Position(BaseModel):
@@ -273,6 +393,23 @@ class Maintenance(BaseModel):
     model_config = ConfigDict(extra="forbid")
     lastOdoKm: float = Field(ge=0, le=9_999_999)
     intervalKm: float = Field(ge=1000, le=50000)
+
+
+class PushKeys(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    p256dh: str = Field(min_length=20, max_length=200)
+    auth: str = Field(min_length=8, max_length=100)
+
+
+class PushSubscription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    endpoint: str = Field(min_length=20, max_length=2048)
+    keys: PushKeys
+
+
+class PushUnsubscribe(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    endpoint: str = Field(min_length=1, max_length=2048)
 
 
 class DoorStates(BaseModel):
@@ -658,7 +795,17 @@ class Login(BaseModel):
     key: str = Field(min_length=1, max_length=256)
 
 
-def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_security_code="", public_origin=""):
+def create_app(
+    demo=False,
+    url=None,
+    owner="",
+    device="",
+    amap_key="",
+    amap_security_code="",
+    public_origin="",
+    vapid_private_key=None,
+    vapid_subject="",
+):
     if not demo and (not owner or len(device) < 32 or owner == device):
         raise RuntimeError(
             "Configure a non-empty OWNER_KEY and a distinct 32+ character DEVICE_KEY"
@@ -666,6 +813,7 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
     engine = create_engine(url or "sqlite://", pool_pre_ping=True)
     sessions = {}
     maintenance_lock = Lock()
+    push_lock = Lock()
     demo_db = MetaData()
     live_clients = {}
     live_tasks = set()
@@ -740,6 +888,13 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         or os.getenv("PUBLIC_ORIGIN", "")
         or "https://mytouareg.ishere.cn"
     ).rstrip("/")
+    if vapid_private_key is None:
+        vapid_private_key = os.getenv("VAPID_PRIVATE_KEY", "")
+    vapid = (
+        load_vapid(vapid_private_key) if vapid_private_key and not demo else None
+    )
+    vapid_subject = vapid_subject or os.getenv("VAPID_SUBJECT", "") or public_origin
+    vapid_public_key = application_server_key(vapid) if vapid else None
     rp_id = urlparse(public_origin).hostname or "localhost"
     webauthn_challenges = {}
 
@@ -804,6 +959,7 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         if demo and read_setting("trip_recording_enabled") is None:
             write_setting("trip_recording_enabled", "1")
             write_setting("trip_recording_since", 0)
+        backfill_push_events()
         yield
         live_clients.clear()
         engine.dispose()
@@ -887,6 +1043,92 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         write_setting("alerts_seen_at", seen)
         return {"ok": True, "alertsSeenAt": seen}
 
+    @app.get("/api/push/status", dependencies=[Depends(viewer)])
+    def push_status():
+        with engine.connect() as conn:
+            count = conn.scalar(select(func.count()).select_from(push_subscriptions))
+        return dict(
+            configured=vapid is not None,
+            publicKey=vapid_public_key,
+            subscriptions=int(count or 0),
+        )
+
+    @app.post("/api/push/subscribe", dependencies=[Depends(viewer)])
+    def push_subscribe(payload: PushSubscription):
+        if vapid is None:
+            raise HTTPException(503, "Push is not configured")
+        if not push_endpoint_allowed(payload.endpoint):
+            raise HTTPException(422, "Unsupported push endpoint")
+        now = int(time.time())
+        with push_lock, engine.begin() as conn:
+            exists = conn.execute(
+                select(push_subscriptions.c.endpoint).where(
+                    push_subscriptions.c.endpoint == payload.endpoint
+                )
+            ).first()
+            if exists is None:
+                count = conn.scalar(
+                    select(func.count()).select_from(push_subscriptions)
+                )
+                if (count or 0) >= MAX_PUSH_SUBSCRIPTIONS:
+                    raise HTTPException(409, "Too many push subscriptions")
+                conn.execute(
+                    push_subscriptions.insert().values(
+                        endpoint=payload.endpoint,
+                        p256dh=payload.keys.p256dh,
+                        auth=payload.keys.auth,
+                        created=now,
+                        updated=now,
+                        failures=0,
+                    )
+                )
+            else:
+                conn.execute(
+                    update(push_subscriptions)
+                    .where(push_subscriptions.c.endpoint == payload.endpoint)
+                    .values(
+                        p256dh=payload.keys.p256dh,
+                        auth=payload.keys.auth,
+                        updated=now,
+                        failures=0,
+                    )
+                )
+            total = conn.scalar(select(func.count()).select_from(push_subscriptions))
+        return dict(ok=True, subscriptions=int(total or 0))
+
+    @app.post("/api/push/unsubscribe", dependencies=[Depends(viewer)])
+    def push_unsubscribe(payload: PushUnsubscribe):
+        with engine.begin() as conn:
+            conn.execute(
+                delete(push_subscriptions).where(
+                    push_subscriptions.c.endpoint == payload.endpoint
+                )
+            )
+        return {"ok": True}
+
+    @app.post("/api/push/test", dependencies=[Depends(viewer)])
+    def push_test():
+        if vapid is None:
+            raise HTTPException(503, "Push is not configured")
+        with engine.connect() as conn:
+            count = conn.scalar(select(func.count()).select_from(push_subscriptions))
+        if not count:
+            raise HTTPException(409, "No push subscription")
+        now = int(time.time())
+        result = dispatch_push_events(
+            [
+                dict(
+                    key=f"test:{now}",
+                    time=now,
+                    kind="test",
+                    message="这是一条测试通知，手机推送已开启。",
+                )
+            ]
+        )
+        if result["sent"] == 0:
+            raise HTTPException(502, "Push delivery failed")
+        return dict(ok=True, **result)
+
     @app.post("/api/tank-capacity", dependencies=[Depends(viewer)])
     def set_tank_capacity(payload: TankCapacity):
         write_setting("tank_capacity_l", payload.capacityL)
@@ -906,7 +1148,7 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         return {"ok": True, "enabled": payload.enabled}
 
     @app.post("/api/maintenance", dependencies=[Depends(viewer)])
-    def set_maintenance(payload: Maintenance):
+    def set_maintenance(payload: Maintenance, background_tasks: BackgroundTasks):
         unchanged = (
             read_setting("service_last_odo_km") == str(payload.lastOdoKm)
             and read_setting("service_interval_km") == str(payload.intervalKm)
@@ -915,6 +1157,12 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         write_setting("service_interval_km", payload.intervalKm)
         if not unchanged:
             write_setting("service_alert_stage", 0)
+        new_events = []
+        event = record_maintenance_alert(maintenance_payload(recent_rows()))
+        if event is not None:
+            new_events = queue_new_push_events([event])
+        if new_events and vapid is not None:
+            background_tasks.add_task(dispatch_push_events, new_events)
         notify_live()
         return {"ok": True}
 
@@ -1054,7 +1302,7 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         return {"ok": True}
 
     @app.post("/api/snapshots", dependencies=[Depends(writer)])
-    def ingest(upload: Upload):
+    def ingest(upload: Upload, background_tasks: BackgroundTasks):
         now = int(time.time())
         if not now - DAY <= upload.captured <= now + 5:
             raise HTTPException(422, "Invalid capture time")
@@ -1079,7 +1327,7 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
                 )
         except IntegrityError:
             raise HTTPException(409, "Duplicate capture time")
-        refresh_analytics()
+        process_snapshot_change(recent_rows(now), background_tasks)
         notify_live()
         return {"ok": True}
 
@@ -1106,7 +1354,7 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         return {"ok": True, "now": now}
 
     @app.post("/api/probe/snapshot", dependencies=[Depends(writer)])
-    def probe_snapshot(upload: ProbeSnapshot):
+    def probe_snapshot(upload: ProbeSnapshot, background_tasks: BackgroundTasks):
         now = int(time.time())
         data = upload.snapshot.clean()
         try:
@@ -1120,12 +1368,12 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
                 )
         except IntegrityError:
             raise HTTPException(409, "Duplicate capture time")
-        refresh_analytics()
+        process_snapshot_change(recent_rows(now), background_tasks)
         notify_live()
         return {"ok": True, "now": now}
 
     @app.post("/api/probe/snapshots", dependencies=[Depends(writer)])
-    def probe_snapshots(batch: ProbeSnapshotBatch):
+    def probe_snapshots(batch: ProbeSnapshotBatch, background_tasks: BackgroundTasks):
         """Upload queued snapshots with their original capture time (offline backfill)."""
         now = int(time.time())
         accepted = duplicates = rejected = 0
@@ -1166,7 +1414,7 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
                 accepted += 1
             conn.execute(delete(snapshots).where(snapshots.c.captured < now - 30 * DAY))
         if accepted:
-            refresh_analytics()
+            process_snapshot_change(recent_rows(now), background_tasks)
             notify_live()
         return dict(ok=True, accepted=accepted, duplicates=duplicates, rejected=rejected)
 
@@ -1782,7 +2030,7 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         remaining = maintenance.get("remainingKm")
         stage = maintenance_alert_stage(remaining)
         if stage == 0:
-            return
+            return None
         if stage == 3:
             message = (
                 "保养已到期，请尽快安排保养"
@@ -1802,12 +2050,14 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
             except (TypeError, ValueError):
                 previous = 0
             if stage <= previous:
-                return
-            conn.execute(
+                return None
+            alert_time = int(time.time())
+            result = conn.execute(
                 maintenance_alerts.insert().values(
-                    time=int(time.time()), message=message
+                    time=alert_time, message=message
                 )
             )
+            alert_id = result.inserted_primary_key[0]
             conn.execute(
                 delete(settings).where(settings.c.key == "service_alert_stage")
             )
@@ -1816,6 +2066,133 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
                     key="service_alert_stage", value=str(stage)
                 )
             )
+        return dict(
+            key=f"maintenance:{alert_id}",
+            time=alert_time,
+            kind="maintenance",
+            message=message,
+        )
+
+    def maintenance_push_events():
+        with engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(maintenance_alerts).order_by(maintenance_alerts.c.time)
+                )
+                .mappings()
+                .all()
+            )
+        return [
+            dict(
+                key=f"maintenance:{row['id']}",
+                time=row["time"],
+                kind="maintenance",
+                message=row["message"],
+            )
+            for row in rows
+        ]
+
+    def queue_new_push_events(events):
+        unique = {}
+        for event in events:
+            unique.setdefault(event["key"], event)
+        if not unique:
+            return []
+        now = int(time.time())
+        queued = []
+        with push_lock, engine.begin() as conn:
+            existing = set(conn.execute(select(push_events.c.key)).scalars().all())
+            for event in unique.values():
+                if event["key"] in existing:
+                    continue
+                conn.execute(
+                    push_events.insert().values(
+                        key=event["key"],
+                        time=int(event["time"]),
+                        kind=str(event.get("kind", "alert"))[:20],
+                        message=str(event["message"])[:300],
+                        created=now,
+                    )
+                )
+                queued.append(event)
+            conn.execute(
+                delete(push_events).where(push_events.c.created < now - 90 * DAY)
+            )
+        return queued
+
+    def dispatch_push_events(events):
+        """Best-effort fan-out; runs after the ingest response when possible."""
+        result = dict(sent=0, failed=0, removed=0)
+        if vapid is None or not events:
+            return result
+        with engine.connect() as conn:
+            subscriptions = conn.execute(select(push_subscriptions)).mappings().all()
+        now = int(time.time())
+        for subscription in subscriptions:
+            info = {
+                "endpoint": subscription["endpoint"],
+                "keys": {
+                    "p256dh": subscription["p256dh"],
+                    "auth": subscription["auth"],
+                },
+            }
+            for event in events:
+                try:
+                    send_web_push(vapid, vapid_subject, info, event)
+                except Exception as exc:
+                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                    if status in (404, 410):
+                        with engine.begin() as conn:
+                            conn.execute(
+                                delete(push_subscriptions).where(
+                                    push_subscriptions.c.endpoint
+                                    == subscription["endpoint"]
+                                )
+                            )
+                        result["removed"] += 1
+                        break
+                    result["failed"] += 1
+                    with engine.begin() as conn:
+                        conn.execute(
+                            update(push_subscriptions)
+                            .where(
+                                push_subscriptions.c.endpoint
+                                == subscription["endpoint"]
+                            )
+                            .values(
+                                last_failure=now,
+                                failures=push_subscriptions.c.failures + 1,
+                            )
+                        )
+                else:
+                    result["sent"] += 1
+                    with engine.begin() as conn:
+                        conn.execute(
+                            update(push_subscriptions)
+                            .where(
+                                push_subscriptions.c.endpoint
+                                == subscription["endpoint"]
+                            )
+                            .values(last_success=now, failures=0)
+                        )
+        return result
+
+    def backfill_push_events():
+        """Mark existing reminders as handled so upgrades never replay history."""
+        queue_new_push_events(
+            snapshot_alert_events(recent_rows()) + maintenance_push_events()
+        )
+
+    def process_snapshot_change(rows, background_tasks):
+        refresh_analytics(rows)
+        events = snapshot_alert_events(rows)
+        maintenance_event = record_maintenance_alert(maintenance_payload(rows))
+        if maintenance_event is not None:
+            events.append(maintenance_event)
+        queued = queue_new_push_events(events)
+        if queued and vapid is not None and background_tasks is not None:
+            background_tasks.add_task(dispatch_push_events, queued)
+        return queued
 
 
     def parking_history_payload(rows, limit=20):
@@ -1943,41 +2320,14 @@ def create_app(demo=False, url=None, owner="", device="", amap_key="", amap_secu
         ]
         save_fuel_events(rows)
         maintenance = maintenance_payload(rows)
-        record_maintenance_alert(maintenance)
         alerts = []
-        previous = set()
-        last_fuel = None
-        last_tires = {}
-        for row in reversed(rows):
-            data = row["data"]
-            opened = (
-                {k for k in OPENINGS if data[k] is True} if data["parked"] else set()
-            )
-            if opened - previous:
-                alerts.append(dict(time=row["captured"], fields=sorted(opened)))
-            previous = opened
-            fuel = _number(data.get("fuelPct"))
-            if fuel is not None:
-                if last_fuel is not None and last_fuel >= 20 > fuel:
-                    alerts.append(
-                        dict(time=row["captured"], fields=[], message=f"油量偏低（{fuel:g}%）")
-                    )
-                last_fuel = fuel
-            for wheel in TIRE_KEYS:
-                value = _number((data.get("tires") or {}).get(wheel))
-                if value is None:
-                    continue
-                old_value = last_tires.get(wheel)
-                if old_value is not None and old_value >= 2.0 > value:
-                    labels = {"fl": "左前", "fr": "右前", "rl": "左后", "rr": "右后"}
-                    alerts.append(
-                        dict(
-                            time=row["captured"],
-                            fields=[],
-                            message=f"{labels[wheel]}胎压偏低（{value:.1f} bar）",
-                        )
-                    )
-                last_tires[wheel] = value
+        for event in snapshot_alert_events(rows):
+            if event["kind"] == "open":
+                alerts.append(dict(time=event["time"], fields=event["fields"]))
+            else:
+                alerts.append(
+                    dict(time=event["time"], fields=[], message=event["message"])
+                )
         with engine.connect() as conn:
             stored_alerts = (
                 conn.execute(
@@ -2232,4 +2582,6 @@ def app():
         os.getenv("AMAP_JS_KEY", ""),
         os.getenv("AMAP_JS_SECURITY_CODE", ""),
         os.getenv("PUBLIC_ORIGIN", ""),
+        os.getenv("VAPID_PRIVATE_KEY", ""),
+        os.getenv("VAPID_SUBJECT", ""),
     )

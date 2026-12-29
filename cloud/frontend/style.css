@@ -1192,6 +1192,23 @@ dialog.mapdialog[open] {
 .maintenance-result.warn { color: #8b5b0b; }
 .maintenance-form .link { margin: 0; padding: 0; }
 
+.push-settings .push-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.push-settings .push-actions button {
+  width: auto;
+  flex: 1 1 auto;
+  margin: 0;
+}
+.push-settings .push-actions .link {
+  flex: 0 1 auto;
+  padding: 10px 4px;
+}
+
 .parking-card { padding: 0; overflow: hidden; background: linear-gradient(112deg, white 45%, #edf6f2); }
 .parking-main {
   display: flex;

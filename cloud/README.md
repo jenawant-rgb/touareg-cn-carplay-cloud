@@ -44,7 +44,7 @@ docker compose ps
 ```
 
 2. 使用现有 HTTPS 反向代理将独立域名转发至 127.0.0.1:8787，限制请求大小和访问频率，关闭 /api/ 缓存和请求体日志。PostgreSQL 仅在 Compose 内网运行。不要把车机的 6001 或 8080 暴露到公网。Docker 默认单进程，登录会话保存在服务进程中，重启或 24 小时后需重新登录。
-3. 浏览器打开 HTTPS 域名，用 OWNER_KEY 登录。手机可添加到主屏幕。PWA 离线只缓存静态界面。
+3. 浏览器打开 HTTPS 域名，用 OWNER_KEY 登录。手机可添加到主屏幕。PWA 离线只缓存静态界面；手机通知推送需要 HTTPS、VAPID 配置并在 iPhone 上从主屏幕打开。
    登录后在「设置 → 修改登录密码」可改密码（至少 8 位，PBKDF2 哈希存 settings 表，重启后仍有效）；修改后保留本设备登录、撤销其他会话。OWNER_KEY 只作为首次/未设置密码时的初始密码；忘记密码需在 db 里清除 settings 的 owner_password 行后重启回退，或直接更新该行哈希。使用短密码时必须保留反向代理登录限速。
 4. 将 DEVICE_KEY 单独配置在采集设备上。车主密钥和数据库密码只用于各自用途。设备写入接口不能用来读取车辆数据。
 
@@ -55,6 +55,26 @@ docker compose ps
 已打开的页面启动时、每 60 秒、恢复可见或重新联网时会检查 `sw.js`。发现新版本后新的 Service Worker 立即接管并清理旧缓存，页面自动刷新一次；首次安装 Service Worker 不会触发刷新。发布新版本只需重新构建并替换镜像中的 `frontend/dist`，无需手动清缓存。
 
 PWA 图标统一使用大众 VW 标：`vw.svg` 用于浏览器标签页，`vw-192.png`、`vw-512.png` 用于安装图标，`vw-maskable-512.png` 用于自适应裁切，iOS 使用 `vw-180.png`。清单和页面引用新的图标文件名，避免已安装 PWA 继续使用旧图标缓存。
+
+### 手机通知推送（PWA Web Push）
+
+登录后「设置 → 手机通知推送」可为本机开启 Web Push。只推送新产生的提醒：停车时车门 / 车窗 / 天窗 / 后备箱未关、油量跌破 20%、胎压跌破 2.0 bar（均按状态跃迁判定），以及保养剩余 2000 / 500 / 0 km 节点。历史提醒不会在部署或订阅后补推；演示模式不启用。
+
+1. 生成并配置 VAPID。私钥只放服务端 `.env`，不要提交或分享：
+
+   ```sh
+   cd cloud
+   .venv/bin/python -m backend.notifications
+   ```
+
+   将输出的 `VAPID_PRIVATE_KEY=...` 追加到 `.env`；`VAPID_SUBJECT` 可选（默认 `PUBLIC_ORIGIN`，建议 `mailto:you@example.com`）。`compose.yaml` 已把这两个变量传入容器。`VAPID_PUBLIC_KEY` 由服务端从私钥推导并通过 `/api/push/status` 返回，前端不用手写。
+2. 重新构建镜像并启动。`Dockerfile.offline` 还需把 `pywebpush==2.5.0` 及其传递依赖（py-vapid、http-ece、aiohttp、requests、cryptography）的 Linux/amd64 Python 3.13 wheel 放进 wheels 目录。
+3. iPhone 需 iOS 16.4+：Safari 打开 HTTPS 域名 → 分享 → 添加到主屏幕 → 从主屏幕图标打开 → 设置 → 手机通知推送 → 开启 → 允许通知 → 发送测试通知。Safari 标签页里无法开启。
+4. 服务器需能出站访问 `https://web.push.apple.com`；Nginx 不需要新增路径，现有 `/api/` 反代即可。订阅端点只接受 Apple / Google / Mozilla / Microsoft 推送服务的 HTTPS 地址，单车主最多 8 个订阅；推送服务返回 404 / 410 时会自动删除失效订阅。
+
+接口均需车主登录 cookie：`GET /api/push/status` 返回 `configured`、`publicKey`、`subscriptions`；`POST /api/push/subscribe` 保存浏览器订阅；`POST /api/push/unsubscribe` 移除；`POST /api/push/test` 发送测试通知。服务端在快照入库（含离线补传）和保养设置保存时生成事件，写入 `push_events` 去重后由后台任务发送；启动时会把旧快照和已有保养提醒标记为已处理，避免升级后刷屏。推送载荷只含标题、提醒文案、去重 tag 和打开路径，不含 VIN、位置或凭据。
+
+后续微信 webhook 可与 Web Push 共用同一事件队列：在 `backend/notifications.py` 增加通道，并在 `dispatch_push_events` 分发即可；当前版本未实现 webhook。
 
 ## 采集端
 
@@ -86,7 +106,7 @@ PWA 图标统一使用大众 VW 标：`vw.svg` 用于浏览器标签页，`vw-19
 - **停车位置**：车机端 `CloudSense` 通过原车 GNSS 取经纬度，只会把有效位置随 `parked=true` 的快照写入 `Snapshot.position`。服务端 `Snapshot.clean()` 只在 parked=true 时保留；`/api/probe/snapshot` 因此会直接保存自动上报的位置。浏览器不提供手工定位按钮。dashboard.parking 返回最新一条带位置的历史，点击卡片打开 Apple 地图。
 - dashValid、airOpeningsKnown、trunkKnown 分别控制遥测、门窗、后备箱有效性。无数据、无效哨兵值和未提供的门锁状态显示未知。车窗和车门只提供分组值。只有已核验的数据源才应同时提供 lockKnown=true 和布尔 locked，本车尚未验证该信号。
 - 车况按采集时间排序。90 秒内只代表近期采集，不能证明当前点火状态。前端登录后连接同源 WebSocket `/api/live` 接收实时车况（断线自动重连，页面可见时兜底刷新）。没有上报时无法确认离车后的变化。
-- 每次新上报清理超过 30 天的记录。仪表板从 30 天内最近 8640 个采样计算（CloudSense 行车 5 秒/停车 30 秒上报），展示 60 条快照、最多 50 条行程和 50 条提醒。采样相隔超过 5 分钟的行程不合并。提醒为应用内历史事件，暂不含系统推送。
+- 每次新上报清理超过 30 天的记录。仪表板从 30 天内最近 8640 个采样计算（CloudSense 行车 5 秒/停车 30 秒上报），展示 60 条快照、最多 50 条行程和 50 条提醒。采样相隔超过 5 分钟的行程不合并。提醒同时写入应用内历史；开启手机通知后，新产生的提醒会通过 PWA Web Push 推送，历史提醒不补推。
 
 ## 实车接入路线
 
@@ -230,7 +250,7 @@ nginx 配置并重建网络栈；生产正式采集仍需走 HTTPS。探针心�
 
 ### 生产部署验证记录
 
-已完成车主授权的私有云部署。服务器项目位于 /home/wwwroot/mytouareg，目录权限 700，凭据 .env 权限 600。生产镜像通过 Dockerfile.offline 构建，使用事先构建的 PWA dist、后端代码和适配 Linux amd64 Python 3.13 的 wheel，执行 pip check。服务器 compose.override.yaml 固定使用本地镜像 mytouareg-local:offline。更新源码后须重建镜像并验证版本；普通重启不会加载新源码。安装目录、凭据和备份不得作为静态文件发布。现有主机 CentOS 7 已结束维护，建议安排迁移，在此之前保持控制功能关闭。
+已完成车主授权的私有云部署。服务器项目位于 /home/wwwroot/mytouareg，目录权限 700，凭据 .env 权限 600。生产镜像通过 Dockerfile.offline 构建，使用事先构建的 PWA dist、后端代码和适配 Linux amd64 Python 3.13 的 wheel，执行 pip check。服务器 compose.override.yaml 固定使用本地镜像 mytouareg-local:offline。更新源码后须重建镜像并验证版本；普通重启不会加载新源码。启用手机通知推送还需重建 wheel 集，包含 `pywebpush==2.5.0` 及其依赖；并在服务器 `.env` 增加 `VAPID_PRIVATE_KEY`（可选 `VAPID_SUBJECT`）。安装目录、凭据和备份不得作为静态文件发布。现有主机 CentOS 7 已结束维护，建议安排迁移，在此之前保持控制功能关闭。
 
 - PostgreSQL 16 和 Web 健康，只有 Web 映射到 127.0.0.1:8787。单独的 Nginx 站点提供 HTTPS 和限速。已核对目标证书 SAN、信任链和外部请求。Certbot 定时器可用，配置了仅匹配该证书的续期重载钩子，未来实际续期待观察。
 - 上线验收通过公网全部静态资源一致性、就绪响应、匿名拒绝、车主登录、退出后拒绝以及生产模式控车关闭。未向生产库写入任何模拟车况，等待首条真实上报。

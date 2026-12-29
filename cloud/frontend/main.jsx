@@ -1739,10 +1739,249 @@ function MaintenanceForm({ data, reload }) {
         {busy ? "正在保存…" : "保存保养设置"}
       </button>
       {message && <small role="status">{message}</small>}
-      <small>按当前总里程与这里填写的上次保养里程计算；只在本机页面提醒。</small>
+      <small>按当前总里程与这里填写的上次保养里程计算；到达提醒节点会出现在用车提醒中，并推送到已开启的手机通知。</small>
     </form>
   );
 }
+
+function pushRegistration() {
+  return navigator.serviceWorker.getRegistration().then((existing) => {
+    if (existing) return existing;
+    return Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("service worker timeout")), 8000),
+      ),
+    ]);
+  });
+}
+
+function urlBase64ToUint8Array(value) {
+  const padding = "=".repeat((4 - (value.length % 4)) % 4);
+  const raw = atob(
+    (value + padding).replace(/-/g, "+").replace(/_/g, "/"),
+  );
+  return Uint8Array.from(raw, (char) => char.charCodeAt(0));
+}
+
+function sameBytes(left, right) {
+  return (
+    left.length === right.length &&
+    left.every((value, index) => value === right[index])
+  );
+}
+
+function PushNotificationSettings() {
+  const [status, setStatus] = useState(null);
+  const [subscription, setSubscription] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [loadError, setLoadError] = useState(false);
+  const ios = /iP(hone|ad|od)/.test(navigator.userAgent);
+  const standalone =
+    window.navigator.standalone === true ||
+    window.matchMedia("(display-mode: standalone)").matches;
+  const needsInstall = ios && !standalone;
+  const supported =
+    window.isSecureContext &&
+    "serviceWorker" in navigator &&
+    "PushManager" in window &&
+    "Notification" in window;
+
+  async function refresh() {
+    try {
+      const next = await api("push/status");
+      setStatus(next);
+      let current = null;
+      if ("serviceWorker" in navigator && "PushManager" in window) {
+        const registration = await navigator.serviceWorker.getRegistration();
+        if (registration) {
+          const existing = await registration.pushManager.getSubscription();
+          if (existing) current = existing.toJSON();
+        }
+      }
+      setSubscription(current);
+      setLoadError(false);
+    } catch {
+      setLoadError(true);
+    }
+  }
+
+  useEffect(() => {
+    refresh();
+  }, []);
+
+  async function enable() {
+    if (busy || !status?.configured || !status.publicKey) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted") {
+        setMessage(
+          permission === "denied"
+            ? "通知权限已被拒绝，请在 iPhone「设置 → 通知 → 云·途锐」中允许后再试。"
+            : "未授予通知权限，手机通知未开启。",
+        );
+        return;
+      }
+      const registration = await pushRegistration();
+      let current = await registration.pushManager.getSubscription();
+      const key = urlBase64ToUint8Array(status.publicKey);
+      if (
+        current?.options?.applicationServerKey &&
+        !sameBytes(
+          new Uint8Array(current.options.applicationServerKey),
+          key,
+        )
+      ) {
+        await current.unsubscribe();
+        current = null;
+      }
+      if (!current) {
+        current = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: key,
+        });
+      }
+      const data = current.toJSON();
+      await api("push/subscribe", "POST", {
+        endpoint: data.endpoint,
+        keys: data.keys,
+      });
+      setSubscription(data);
+      setStatus(await api("push/status"));
+      setMessage("手机通知已开启。可以点「发送测试通知」确认能收到。");
+    } catch (error) {
+      setMessage(
+        error?.name === "NotAllowedError"
+          ? "未授予通知权限，请在系统设置中允许后重试。"
+          : "开启失败，请确认已添加到主屏幕并联网后重试。",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function disable() {
+    if (busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      const current = registration
+        ? await registration.pushManager.getSubscription()
+        : null;
+      const endpoint = current?.endpoint || subscription?.endpoint;
+      if (current) await current.unsubscribe();
+      if (endpoint) {
+        await api("push/unsubscribe", "POST", { endpoint });
+      }
+      setSubscription(null);
+      setStatus(await api("push/status"));
+      setMessage("手机通知已关闭。");
+    } catch {
+      setMessage("关闭未完成，请刷新后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function sendTest() {
+    if (busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await api("push/test", "POST");
+      setMessage(
+        result.sent > 0
+          ? "测试通知已发送，请查看手机通知中心。"
+          : "测试通知未发送。",
+      );
+    } catch (error) {
+      setMessage(
+        error.message === "409"
+          ? "当前没有可用的推送订阅，请先开启手机通知。"
+          : error.message === "503"
+            ? "服务器尚未配置 VAPID 密钥。"
+            : "测试通知发送失败，请稍后重试或重新开启手机通知。",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  let hint;
+  if (loadError) {
+    hint = "无法读取通知状态，请刷新后重试。";
+  } else if (!status) {
+    hint = "正在检查通知状态…";
+  } else if (!status.configured) {
+    hint = "服务器尚未配置 VAPID 密钥，暂不可开启。";
+  } else if (needsInstall) {
+    hint =
+      "请先在 Safari 分享菜单选择「添加到主屏幕」，再从主屏幕打开本页开启通知。";
+  } else if (!supported) {
+    hint =
+      "当前浏览器不支持 Web Push；iPhone 需 iOS 16.4+ 并使用主屏幕 App。";
+  } else if (subscription) {
+    hint = `本机已开启；服务器共有 ${status.subscriptions || 0} 个通知订阅。`;
+  } else {
+    hint = "本机尚未开启。";
+  }
+
+  return (
+    <div className="password-form push-settings">
+      <h3>
+        <Bell size={18} aria-hidden="true" />
+        手机通知推送
+      </h3>
+      <small>{hint}</small>
+      {status?.configured &&
+        supported &&
+        !needsInstall &&
+        !loadError && (
+          <div className="push-actions">
+            {subscription ? (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={disable}
+              >
+                {busy ? "处理中…" : "关闭手机通知"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy || !status.publicKey}
+                onClick={enable}
+              >
+                {busy ? "处理中…" : "开启手机通知"}
+              </button>
+            )}
+            {(status.subscriptions || 0) > 0 && (
+              <button
+                type="button"
+                className="link"
+                disabled={busy}
+                onClick={sendTest}
+              >
+                发送测试通知
+              </button>
+            )}
+          </div>
+        )}
+      {message && <small role="status">{message}</small>}
+      <small>
+        通过 PWA Web Push 只推送新提醒，不会补发历史记录；iPhone 需 iOS 16.4+
+        并添加到主屏幕。
+      </small>
+    </div>
+  );
+}
+
 const reasons = {
   connection: "采集端无法连接车况接口",
   access: "车况接口拒绝访问，请核对本地授权",
@@ -2004,6 +2243,7 @@ function App() {
                 <>
                   <TankCapacityForm value={state.fuel?.tankCapacityL} reload={reload} />
                   <MaintenanceForm data={state.maintenance} reload={reload} />
+                  <PushNotificationSettings />
                   <PasswordForm />
                   <PasskeySettings />
                 </>
