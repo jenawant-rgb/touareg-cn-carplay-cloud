@@ -24,6 +24,7 @@ def test_web_push_payload_is_minimal():
         web_push_payload(
             {
                 "key": "open:123",
+                "title": "车窗未关",
                 "message": "停车时车窗未关",
                 "lat": 37.0,
                 "vin": "secret",
@@ -31,12 +32,19 @@ def test_web_push_payload_is_minimal():
         )
     )
     assert payload == {
-        "title": "云·途锐",
+        "title": "车窗未关",
         "body": "停车时车窗未关",
         "tag": "open:123",
         "url": "/",
     }
     assert "secret" not in json.dumps(payload, ensure_ascii=False)
+
+
+def test_web_push_payload_has_a_generic_fallback_title():
+    payload = json.loads(
+        web_push_payload({"key": "open:456", "message": "停车时车窗未关"})
+    )
+    assert payload["title"] == "车辆提醒"
 
 
 def test_push_endpoint_allowlist():
