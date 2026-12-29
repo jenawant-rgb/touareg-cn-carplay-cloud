@@ -322,6 +322,7 @@ def snapshot_alert_events(rows):
                     time=captured,
                     kind="open",
                     fields=fields,
+                    title="、".join(OPENING_LABELS[field] for field in fields) + "未关",
                     message="停车时"
                     + "、".join(OPENING_LABELS[field] for field in fields)
                     + "未关",
@@ -337,6 +338,7 @@ def snapshot_alert_events(rows):
                         time=captured,
                         kind="fuel",
                         fields=[],
+                        title="油量偏低",
                         message=f"油量偏低（{fuel:g}%）",
                     )
                 )
@@ -353,6 +355,7 @@ def snapshot_alert_events(rows):
                         time=captured,
                         kind="tire",
                         fields=[],
+                        title="胎压偏低",
                         message=f"{TIRE_LABELS[wheel]}胎压偏低（{value:.1f} bar）",
                     )
                 )
@@ -1121,6 +1124,7 @@ def create_app(
                     key=f"test:{now}",
                     time=now,
                     kind="test",
+                    title="测试通知",
                     message="这是一条测试通知，手机推送已开启。",
                 )
             ]
@@ -2070,6 +2074,7 @@ def create_app(
             key=f"maintenance:{alert_id}",
             time=alert_time,
             kind="maintenance",
+            title="保养提醒",
             message=message,
         )
 
@@ -2087,6 +2092,7 @@ def create_app(
                 key=f"maintenance:{row['id']}",
                 time=row["time"],
                 kind="maintenance",
+                title="保养提醒",
                 message=row["message"],
             )
             for row in rows

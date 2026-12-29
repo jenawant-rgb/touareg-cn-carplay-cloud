@@ -1547,6 +1547,7 @@ def test_push_subscription_validation_and_test_notification(push_client, monkeyp
     assert result.status_code == 200 and result.json()["sent"] == 1
     assert len(calls) == 1
     assert calls[0][0]["endpoint"] == PUSH_SUBSCRIPTION["endpoint"]
+    assert calls[0][1]["title"] == "测试通知"
     assert "测试通知" in calls[0][1]["message"]
 
     assert push_client.post(
@@ -1581,6 +1582,7 @@ def test_push_alert_events_deduplicate_and_do_not_replay_history(
 
     send(base, windowsOpen=True)
     assert [event["key"] for _, event in calls] == [f"open:{base}"]
+    assert calls[0][1]["title"] == "车窗未关"
     assert calls[0][1]["message"] == "停车时车窗未关"
     # Still open on the next snapshot: no repeated notification.
     send(base + 10, windowsOpen=True)
@@ -1597,6 +1599,7 @@ def test_push_alert_events_deduplicate_and_do_not_replay_history(
     )
     messages = [event["message"] for _, event in calls]
     assert messages[1:] == ["油量偏低（15%）", "左前胎压偏低（1.9 bar）"]
+    assert [event["title"] for _, event in calls[1:]] == ["油量偏低", "胎压偏低"]
     # Staying low is not a new crossing.
     send(
         base + 40,
@@ -1639,6 +1642,7 @@ def test_push_maintenance_alert_fires_without_dashboard(push_client, monkeypatch
     assert len(calls) == 1
     event = calls[0][1]
     assert event["kind"] == "maintenance" and "2000" in event["message"]
+    assert event["title"] == "保养提醒"
     # Opening the dashboard (or saving unchanged settings) must not duplicate it.
     push_client.get("/api/dashboard")
     push_client.get("/api/dashboard")

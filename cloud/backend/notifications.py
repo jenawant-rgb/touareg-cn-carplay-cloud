@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives import serialization
 from py_vapid import Vapid01
 from pywebpush import webpush
 
-DEFAULT_TITLE = "云·途锐"
+DEFAULT_TITLE = "车辆提醒"
 
 
 def load_vapid(private_key):
@@ -41,7 +41,7 @@ def web_push_payload(event):
     """Serialize the minimal reminder payload shown by the service worker."""
     return json.dumps(
         {
-            "title": DEFAULT_TITLE,
+            "title": event.get("title") or DEFAULT_TITLE,
             "body": event["message"],
             "tag": event["key"],
             "url": "/",
