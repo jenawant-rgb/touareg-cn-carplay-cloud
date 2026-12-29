@@ -3,6 +3,7 @@ import {
   BookOpen,
   CalendarDays,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   CircleAlert,
   Clock3,
@@ -154,7 +155,7 @@ function SpecList({ specs }) {
   );
 }
 
-function Suggestion({ item }) {
+function Suggestion({ item, onOpen }) {
   const Icon =
     item.status === "overdue"
       ? TriangleAlert
@@ -162,9 +163,13 @@ function Suggestion({ item }) {
         ? CircleAlert
         : Clock3;
   return (
-    <div className={"maintenance-suggestion " + statusTone(item)}>
+    <button
+      type="button"
+      className={"maintenance-suggestion " + statusTone(item)}
+      onClick={onOpen}
+    >
       <span className="maintenance-suggestion-icon">
-        <Icon size={18} />
+        <Icon size={18} aria-hidden="true" />
       </span>
       <span className="maintenance-suggestion-copy">
         <strong>{item.name}</strong>
@@ -172,7 +177,12 @@ function Suggestion({ item }) {
           {statusText(item)} · {remainingText(item)}
         </small>
       </span>
-    </div>
+      <ChevronRight
+        className="maintenance-suggestion-arrow"
+        size={18}
+        aria-hidden="true"
+      />
+    </button>
   );
 }
 
@@ -303,7 +313,12 @@ export function MaintenancePage({ data, open }) {
               <button
                 type="button"
                 className="primary"
-                onClick={() => open({ kind: "maintenance-form" })}
+                onClick={() =>
+                  open({
+                    kind: "maintenance-form",
+                    selectedItems: [next.id],
+                  })
+                }
               >
                 记录本次保养
               </button>
@@ -375,7 +390,16 @@ export function MaintenancePage({ data, open }) {
         {priority.length > 0 ? (
           <div className="maintenance-suggestions">
             {priority.map((item) => (
-              <Suggestion item={item} key={item.id} />
+              <Suggestion
+                item={item}
+                key={item.id}
+                onOpen={() =>
+                  open({
+                    kind: "maintenance-form",
+                    selectedItems: [item.id],
+                  })
+                }
+              />
             ))}
           </div>
         ) : (
@@ -450,6 +474,7 @@ export function MaintenanceForm({
   data,
   record,
   baseline,
+  selectedItems,
   api,
   reload,
   close,
@@ -469,9 +494,11 @@ export function MaintenanceForm({
         ? String(Math.round(data.currentOdoKm))
         : "",
   );
-  const [selected, setSelected] = useState(() =>
-    record ? [...(record.items || [])] : ["oil_filter"],
-  );
+  const [selected, setSelected] = useState(() => {
+    if (record) return [...(record.items || [])];
+    if (selectedItems?.length) return [...selectedItems];
+    return ["oil_filter"];
+  });
   const [custom, setCustom] = useState(
     record ? (record.customItems || []).join("、") : "",
   );

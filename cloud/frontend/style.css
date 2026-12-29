@@ -1410,12 +1410,16 @@ p.maintenance-big {
 .maintenance-suggestion {
   display: flex;
   align-items: flex-start;
+  width: 100%;
   gap: 10px;
   padding: 10px 12px;
   border: 1px solid #e4eeee;
   border-radius: 14px;
   background: #f8fbfb;
+  color: inherit;
+  text-align: left;
 }
+.maintenance-suggestion:hover { color: inherit; border-color: #b9d8d2; }
 .maintenance-suggestion.low {
   border-color: #f0d5ce;
   background: #fff8f5;
@@ -1424,6 +1428,8 @@ p.maintenance-big {
   border-color: #eeddb8;
   background: #fffcf3;
 }
+.maintenance-suggestion.low:hover { border-color: #e2bbae; }
+.maintenance-suggestion.warn:hover { border-color: #e4cf9f; }
 .maintenance-suggestion-icon {
   display: inline-flex;
   flex: 0 0 auto;
@@ -1440,6 +1446,11 @@ p.maintenance-big {
   gap: 2px;
 }
 .maintenance-suggestion-copy strong { font-size: 14px; }
+.maintenance-suggestion-arrow {
+  flex: 0 0 auto;
+  align-self: center;
+  color: var(--muted);
+}
 .maintenance-unrecorded { display: block; margin-top: 8px; }
 .maintenance-more {
   display: inline-flex;
@@ -1633,9 +1644,12 @@ p.maintenance-big {
 .maintenance-form form { margin-top: 12px; }
 .maintenance-form-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: 10px;
 }
+.maintenance-form-row > label { min-width: 0; }
+.maintenance-form-row input { height: 46px; min-width: 0; max-width: 100%; }
 .maintenance-form label {
   display: block;
   margin-top: 12px;

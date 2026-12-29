@@ -2334,10 +2334,16 @@ function App() {
               <Records mode="alerts" items={state.alerts} />
             ) : detail?.kind === "maintenance-form" ? (
               <MaintenanceForm
-                key={detail.record?.id ?? (detail.baseline ? "baseline" : "new")}
+                key={
+                  detail.record?.id ??
+                  (detail.baseline
+                    ? "baseline"
+                    : "new:" + (detail.selectedItems || []).join(","))
+                }
                 data={state.maintenance}
                 record={detail.record}
                 baseline={detail.baseline}
+                selectedItems={detail.selectedItems}
                 api={api}
                 reload={reload}
                 close={() => show(null)}
