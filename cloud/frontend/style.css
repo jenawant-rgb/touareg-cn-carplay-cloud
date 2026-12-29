@@ -1675,6 +1675,64 @@ p.maintenance-big {
   color: #8a9b9e;
   background: #f0f4f4;
 }
+.maintenance-date-control {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 46px;
+  margin-top: 6px;
+  padding: 0 12px;
+  overflow: hidden;
+  border: 1px solid #c9dada;
+  border-radius: 12px;
+  background: #fff;
+  color: #142d35;
+  font-size: 16px;
+  cursor: pointer;
+}
+.maintenance-date-control:focus-within {
+  outline: 3px solid #39ad95;
+  outline-offset: 1px;
+}
+.maintenance-date-control.disabled {
+  color: #8a9b9e;
+  background: #f0f4f4;
+  cursor: default;
+}
+.maintenance-date-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.maintenance-date-control > svg {
+  flex: 0 0 auto;
+  color: var(--green);
+}
+.maintenance-date-control.disabled > svg { color: #8a9b9e; }
+.maintenance-form .maintenance-date-control input[type="date"] {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  opacity: 0;
+  cursor: pointer;
+  outline: 0;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.maintenance-date-control.disabled input { cursor: default; }
 .maintenance-form textarea {
   min-height: 84px;
   resize: vertical;

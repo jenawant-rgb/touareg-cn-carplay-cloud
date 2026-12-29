@@ -605,13 +605,27 @@ export function MaintenanceForm({
         <div className="maintenance-form-row">
           <label>
             保养日期
-            <input
-              type="date"
-              value={date}
-              max={today}
-              disabled={unknownDate}
-              onChange={(event) => setDate(event.target.value)}
-            />
+            <span className={"maintenance-date-control" + (unknownDate ? " disabled" : "")}>
+              <span className="maintenance-date-value" aria-hidden="true">
+                {date ? date.replace(/-/g, "/") : "选择日期"}
+              </span>
+              <CalendarDays size={18} aria-hidden="true" />
+              <input
+                type="date"
+                value={date}
+                max={today}
+                disabled={unknownDate}
+                aria-label="保养日期"
+                onChange={(event) => setDate(event.target.value)}
+                onClick={(event) => {
+                  if (typeof event.currentTarget.showPicker === "function") {
+                    try {
+                      event.currentTarget.showPicker();
+                    } catch {}
+                  }
+                }}
+              />
+            </span>
           </label>
           <label>
             保养里程（km）
