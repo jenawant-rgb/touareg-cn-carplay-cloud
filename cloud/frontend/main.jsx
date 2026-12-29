@@ -437,21 +437,23 @@ function Parking({ row, amap, history = [], missing = null, onDelete }) {
         >
           <X />
         </button>
-        <h3>
-          <MapPin />
-          {row ? "最后停车 · " + date(row.captured) : "停车位置"}
-        </h3>
-        <div ref={mapDiv} className="amapbox" />
-        {mapError && (
-          <p className="notice" role="alert">
-            {mapError}
-          </p>
-        )}
-        <small>
-          {(p
-            ? p.label || address || (addressFailed ? "地址暂不可用" : "正在获取地址…")
-            : "位置不可用（车机未上报有效坐标），地图未标记车辆位置") + " · 高德地图"}
-        </small>
+        <div className="dialog-body">
+          <h3>
+            <MapPin />
+            {row ? "最后停车 · " + date(row.captured) : "停车位置"}
+          </h3>
+          <div ref={mapDiv} className="amapbox" />
+          {mapError && (
+            <p className="notice" role="alert">
+              {mapError}
+            </p>
+          )}
+          <small>
+            {(p
+              ? p.label || address || (addressFailed ? "地址暂不可用" : "正在获取地址…")
+              : "位置不可用（车机未上报有效坐标），地图未标记车辆位置") + " · 高德地图"}
+          </small>
+        </div>
       </dialog>
     </>
   );
@@ -572,6 +574,7 @@ function ParkingHistory({ items = [], amap, onDelete }) {
         >
           <X />
         </button>
+        <div className="dialog-body">
         <h2>最近停车地点</h2>
         <small>按最近停车时间排序 · 点击一项查看地图</small>
         <div className="parking-history-list">
@@ -613,6 +616,7 @@ function ParkingHistory({ items = [], amap, onDelete }) {
             );
           })}
         </div>
+        </div>
       </dialog>
       <dialog
         ref={mapDialog}
@@ -627,6 +631,7 @@ function ParkingHistory({ items = [], amap, onDelete }) {
         >
           <X />
         </button>
+        <div className="dialog-body">
         <h3><MapPin />{selected ? "停车位置 · " + date(selected.time) : "停车位置"}</h3>
         <div ref={mapDiv} className="amapbox" />
         {mapError && <p className="notice" role="alert">{mapError}</p>}
@@ -635,6 +640,7 @@ function ParkingHistory({ items = [], amap, onDelete }) {
             ? (addresses[selected.lat + "," + selected.lon] || "地址暂不可用") + " · 高德地图"
             : ""}
         </small>
+        </div>
       </dialog>
     </>
   );
@@ -2309,6 +2315,7 @@ function App() {
             >
               <X />
             </button>
+            <div className="dialog-body">
             {detail === "history" ? (
               <Records mode="history" items={state.history} open={show} />
             ) : detail === "alerts" ? (
@@ -2330,6 +2337,7 @@ function App() {
                 </>
               )
             )}
+            </div>
           </dialog>
           </>
         )}
