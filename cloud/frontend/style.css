@@ -1192,17 +1192,19 @@ dialog.mapdialog[open] {
 .maintenance-result.warn { color: #8b5b0b; }
 .maintenance-form .link { margin: 0; padding: 0; }
 
-.push-settings .push-test {
-  margin-top: 10px;
-  border-color: #c9dada;
-  background: #fff;
+.push-settings .push-test-link {
+  display: inline;
+  min-height: 0;
+  margin-left: 4px;
+  padding: 0;
+  background: transparent;
   color: var(--green);
+  font: inherit;
   font-weight: 600;
+  white-space: nowrap;
 }
-.push-settings .push-test:hover:not(:disabled) {
-  border-color: #aacbc5;
-  background: #f1f8f6;
-  color: var(--green);
+.push-settings .push-test-link:hover:not(:disabled) {
+  color: #075d55;
 }
 
 .parking-card { padding: 0; overflow: hidden; background: linear-gradient(112deg, white 45%, #edf6f2); }

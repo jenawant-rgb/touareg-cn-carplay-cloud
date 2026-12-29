@@ -1959,17 +1959,19 @@ function PushNotificationSettings() {
             {busy ? "处理中…" : "开启手机通知"}
           </button>
         ))}
-      <small>iPhone 需 iOS 16.4+ 并添加到主屏幕。</small>
-      {canConfigurePush && (status.subscriptions || 0) > 0 && (
-        <button
-          type="button"
-          className="primary push-test"
-          disabled={busy}
-          onClick={sendTest}
-        >
-          发送测试通知
-        </button>
-      )}
+      <small>
+        iPhone 需 iOS 16.4+ 并添加到主屏幕。{" "}
+        {canConfigurePush && (status.subscriptions || 0) > 0 && (
+          <button
+            type="button"
+            className="push-test-link"
+            disabled={busy}
+            onClick={sendTest}
+          >
+            发送测试通知
+          </button>
+        )}
+      </small>
       {message && <small role="status">{message}</small>}
     </div>
   );
