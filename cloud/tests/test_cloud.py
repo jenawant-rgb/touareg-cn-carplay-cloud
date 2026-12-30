@@ -2048,3 +2048,188 @@ def test_push_upgrade_backfill_skips_existing_history(tmp_path, monkeypatch):
         reopened = sample(base + 180, parked=True, windowsOpen=True, fuelPct=30)
         assert c.post("/api/snapshots", json=reopened, headers=AUTH).is_success
         assert [event["key"] for _, event in calls] == [f"open:{base + 180}"]
+
+
+def test_paginated_records_support_date_filters_and_page_jumps(tmp_path):
+    import calendar
+    import json as _json
+    import sqlite3
+    from datetime import date, timedelta
+
+    db = tmp_path / "pagination.db"
+    app = create_app(False, f"sqlite:///{db}", OWNER, DEVICE)
+    now = int(time.time())
+    today = date(*time.gmtime(now + 8 * 3600)[:3])
+
+    def iso(days_ago):
+        return (today - timedelta(days=days_ago)).isoformat()
+
+    def local_noon(days_ago):
+        d = today - timedelta(days=days_ago)
+        return (
+            calendar.timegm((d.year, d.month, d.day, 12, 0, 0))
+            - 8 * 3600
+        )
+
+    history_times = [
+        local_noon(5),
+        local_noon(5) + 3600,
+        local_noon(4),
+        local_noon(3),
+        local_noon(3) + 3600,
+    ]
+    trip_rows = [
+        (
+            local_noon(3),
+            local_noon(3) + 600,
+            10.0,
+            {"start": local_noon(3), "end": local_noon(3) + 600, "km": 10.0, "track": []},
+            now,
+            None,
+        ),
+        (
+            local_noon(2),
+            local_noon(2) + 600,
+            20.0,
+            {"start": local_noon(2), "end": local_noon(2) + 600, "km": 20.0, "track": []},
+            now,
+            None,
+        ),
+        (
+            local_noon(2) + 3600,
+            local_noon(2) + 4200,
+            15.0,
+            {
+                "start": local_noon(2) + 3600,
+                "end": local_noon(2) + 4200,
+                "km": 15.0,
+            },
+            now,
+            now,
+        ),
+        (
+            local_noon(1),
+            local_noon(1) + 600,
+            30.0,
+            {"start": local_noon(1), "end": local_noon(1) + 600, "km": 30.0},
+            now,
+            None,
+        ),
+    ]
+    fuel_rows = [
+        (local_noon(3), 20.0, 50.0, 0.0, 200.0),
+        (local_noon(2), 30.0, 40.0, 0.0, 400.0),
+        (local_noon(1), 20.0, 60.0, 0.0, 700.0),
+    ]
+
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.get("/api/history").status_code == 401
+        assert c.post("/api/session", json={"key": OWNER}).is_success
+        with sqlite3.connect(db) as conn:
+            conn.executemany(
+                "insert into snapshots(captured,received,data) values(?,?,?)",
+                [
+                    (
+                        at,
+                        at,
+                        _json.dumps(
+                            {
+                                "speedKmh": 0,
+                                "parked": True,
+                                "fuelPct": 50,
+                                "rangeKm": 500,
+                            }
+                        ),
+                    )
+                    for at in history_times
+                ],
+            )
+            conn.executemany(
+                "insert into trip_records(start,end,km,payload,recorded,deleted_at) "
+                "values(?,?,?,?,?,?)",
+                [
+                    (
+                        start,
+                        end,
+                        km,
+                        _json.dumps(payload),
+                        recorded,
+                        deleted,
+                    )
+                    for start, end, km, payload, recorded, deleted in trip_rows
+                ],
+            )
+            conn.executemany(
+                "insert into fuel_events(at,before_pct,after_pct,liters_est,odo_km) "
+                "values(?,?,?,?,?)",
+                fuel_rows,
+            )
+
+        history = c.get(
+            "/api/history", params={"page": 1, "pageSize": 2}
+        ).json()
+        assert history["total"] == 5
+        assert history["totalPages"] == 3
+        assert history["page"] == 1
+        assert [item["captured"] for item in history["items"]] == [
+            history_times[-1],
+            history_times[-2],
+        ]
+        history = c.get("/api/history", params={"page": 9, "pageSize": 2}).json()
+        assert history["page"] == 3
+        assert [item["captured"] for item in history["items"]] == [
+            history_times[0]
+        ]
+        history = c.get(
+            "/api/history",
+            params={"from": iso(4), "to": iso(4), "pageSize": 2},
+        ).json()
+        assert history["total"] == 1
+        assert history["items"][0]["captured"] == history_times[2]
+        history = c.get(
+            "/api/history", params={"from": iso(5), "to": iso(4), "pageSize": 2}
+        ).json()
+        assert history["total"] == 3
+        assert history["totalPages"] == 2
+        assert c.get(
+            "/api/history", params={"from": iso(3), "to": iso(4)}
+        ).status_code == 422
+
+        trips = c.get("/api/trips", params={"page": 1, "pageSize": 2}).json()
+        assert trips["total"] == 3
+        assert trips["totalPages"] == 2
+        assert [item["start"] for item in trips["items"]] == [
+            local_noon(1),
+            local_noon(2),
+        ]
+        assert all("track" not in item for item in trips["items"])
+        trips = c.get("/api/trips", params={"page": 9, "pageSize": 2}).json()
+        assert trips["page"] == 2
+        assert [item["start"] for item in trips["items"]] == [local_noon(3)]
+        trips = c.get(
+            "/api/trips", params={"from": iso(2), "to": iso(2), "pageSize": 2}
+        ).json()
+        assert trips["total"] == 1
+        assert trips["items"][0]["start"] == local_noon(2)
+
+        fuel = c.get(
+            "/api/fuel-events", params={"page": 1, "pageSize": 2}
+        ).json()
+        assert fuel["total"] == 3
+        assert fuel["totalPages"] == 2
+        assert fuel["items"][0]["at"] == local_noon(1)
+        assert fuel["items"][0]["liters_est"] == 36.0
+        assert fuel["items"][0]["distanceKm"] == 300.0
+        assert fuel["items"][0]["avgL100"] == 12.0
+        fuel = c.get(
+            "/api/fuel-events", params={"page": 9, "pageSize": 2}
+        ).json()
+        assert fuel["page"] == 2
+        assert [item["at"] for item in fuel["items"]] == [local_noon(3)]
+        fuel = c.get(
+            "/api/fuel-events",
+            params={"from": iso(2), "to": iso(2), "pageSize": 2},
+        ).json()
+        assert fuel["total"] == 1
+        assert fuel["items"][0]["distanceKm"] == 200.0
+        assert fuel["items"][0]["avgL100"] == 4.5
