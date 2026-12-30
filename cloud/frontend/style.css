@@ -1315,6 +1315,18 @@ dialog.mapdialog[open] {
   margin: 8px 0 12px;
   background: #e8efee;
 }
+.trip-car-marker {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 58px;
+  pointer-events: none;
+  user-select: none;
+}
+.trip-car-marker svg {
+  display: block;
+  filter: drop-shadow(0 2px 4px rgba(6, 47, 43, 0.34));
+}
 
 .service-note {
   display: flex;

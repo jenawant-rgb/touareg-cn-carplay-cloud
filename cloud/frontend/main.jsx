@@ -1,6 +1,7 @@
 import AMapLoader from "@amap/amap-jsapi-loader";
 import React, { useEffect, useState, useRef } from "react";
 import { createRoot } from "react-dom/client";
+import { flowHeading, flowPathMetrics, flowPosition } from "./tripFlow.js";
 import {
   CarFront,
   Route,
@@ -359,6 +360,22 @@ function loadAmap(amap) {
   }
   return amapLoaderPromise;
 }
+const flowCarMarker = `
+  <div class="trip-car-marker" aria-hidden="true">
+    <svg viewBox="0 0 36 56" width="36" height="56" aria-hidden="true" focusable="false">
+      <ellipse cx="18" cy="52.5" rx="10.5" ry="2.6" fill="#062f2b" opacity=".22" />
+      <path d="M6.5 18.5C6.5 9.8 11.5 4.5 18 4.5s11.5 5.3 11.5 14v18.8c0 7.6-5.1 13.7-11.5 13.7s-11.5-6.1-11.5-13.7V18.5Z" fill="#0f766e" stroke="#fff" stroke-width="2.4" />
+      <path d="M10.4 20.5c.4-4.3 3.4-6.9 7.6-6.9s7.2 2.6 7.6 6.9l-.5 3.7c-4.4-1.6-9.8-1.6-14.2 0l-.5-3.7Z" fill="#d8fff9" />
+      <rect x="10.9" y="25.7" width="14.2" height="11.8" rx="4.8" fill="#0a554e" />
+      <path d="M12 38.5h12l-.5 3.1c-.3 1.5-2.2 2.4-5.5 2.4s-5.2-.9-5.5-2.4l-.5-3.1Z" fill="#a5eee4" />
+      <path d="M18 27.9l2.6 3.5h-1.7v2.9h-1.8v-2.9h-1.7l2.6-3.5Z" fill="#d8fff9" />
+      <ellipse cx="11.2" cy="9.2" rx="2.2" ry="1.5" fill="#fff3a8" />
+      <ellipse cx="24.8" cy="9.2" rx="2.2" ry="1.5" fill="#fff3a8" />
+      <rect x="9.1" y="45.9" width="4" height="2.2" rx="1.1" fill="#ffb4a3" />
+      <rect x="22.9" y="45.9" width="4" height="2.2" rx="1.1" fill="#ffb4a3" />
+    </svg>
+  </div>
+`;
 function Parking({ row, amap, history = [], missing = null, onDelete }) {
   const [open, setOpen] = useState(false);
   const [mapError, setMapError] = useState("");
@@ -1090,6 +1107,8 @@ function TripDetail({ trip, amap, onDelete }) {
   useEffect(() => {
     if (!track || track.length < 2 || !mapDiv.current || !amap || !amap.key) return;
     let cancelled = false;
+    let flowFrame = 0;
+    let flowObserver = null;
     loadAmap(amap)
       .then((AMap) => {
         if (cancelled || !mapDiv.current) return;
@@ -1114,10 +1133,52 @@ function TripDetail({ trip, amap, onDelete }) {
         map.add(new AMap.Marker({ position: path[path.length - 1], title: trip.position ? "终点" : "最后有效定位" }));
         map.setFitView([line], false, [40, 40, 40, 40]);
         mapObj.current = map;
+
+        const { cumulative, total } = flowPathMetrics(path);
+        const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+        if (!reduceMotion && total > 0.5) {
+          const car = new AMap.Marker({
+            position: path[0],
+            angle: flowHeading(path, cumulative, total, 0),
+            anchor: "center",
+            zIndex: 180,
+            bubble: false,
+            clickable: false,
+            content: flowCarMarker,
+          });
+          map.add(car);
+          const duration = Math.min(9000, Math.max(3200, 2000 + total * 0.35));
+          let startAt = null;
+          const animate = (now) => {
+            if (cancelled) return;
+            if (startAt === null) startAt = now;
+            const progress = Math.min(1, (now - startAt) / duration);
+            car.setPosition(flowPosition(path, cumulative, total, progress));
+            car.setAngle(flowHeading(path, cumulative, total, progress));
+            if (progress < 1) flowFrame = requestAnimationFrame(animate);
+          };
+          const start = () => {
+            flowFrame = requestAnimationFrame(animate);
+          };
+          if ("IntersectionObserver" in window) {
+            flowObserver = new IntersectionObserver((entries) => {
+              if (cancelled || !entries.some((entry) => entry.isIntersecting)) return;
+              flowObserver?.disconnect();
+              flowObserver = null;
+              start();
+            }, { threshold: 0.2 });
+            flowObserver.observe(mapDiv.current);
+          } else {
+            start();
+          }
+        }
       })
       .catch(() => { if (!cancelled) setTrackError("行程轨迹地图加载失败"); });
     return () => {
       cancelled = true;
+      cancelAnimationFrame(flowFrame);
+      flowObserver?.disconnect();
+      flowObserver = null;
       if (mapObj.current) { mapObj.current.destroy(); mapObj.current = null; }
     };
   }, [track, amap && amap.key]);
