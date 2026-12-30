@@ -527,7 +527,8 @@ nav button:disabled:hover {
   padding: 14px 0;
   justify-content: flex-start;
 }
-.record:first-of-type {
+.record:first-of-type,
+.date-range + .record {
   margin-top: 15px;
 }
 .record:last-child {
