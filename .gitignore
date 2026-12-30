@@ -1,23 +1,22 @@
 # Local environments and package caches
 .venv/
-cloud/.venv/
+apps/api/.venv/
 node_modules/
-cloud/frontend/node_modules/
-cloud/frontend/dist/
-cloud/frontend/.vite/
+apps/web/node_modules/
+apps/web/dist/
+dist/
 
 # Build and test output
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
-src/cloudsense/out/
-src/out/
+edge/cloudsense/out/
 *.log
 
 # Secrets, local configuration and databases
 .env
-cloud/.env
+apps/api/.env
 *.db
 *.db-*
 *.sqlite

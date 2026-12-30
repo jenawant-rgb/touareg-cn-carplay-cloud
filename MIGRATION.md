@@ -15,37 +15,35 @@
 - 未跟踪但相关：`docs/11-锁车后网络与远程控车.md`、`docs/12-众行家原厂链路与OBD替代评估.md`、`docs/13-自建OCU落地方案.md`
 - 未纳入：`VW_SleepProbe`、`src/sleepprobe`、`tools/sleepprobe` 等非云产品内容
 
-这些未提交文档已完整保存在 [`docs/migration/worktree-2026-12-30/`](docs/migration/worktree-2026-12-30/)；`MANIFEST.txt` 记录来源状态，`modified-docs.patch` 是两份已修改文档的差异。当前工作树版本的四份云/网络文档（10、11、12-众行家、13-自建 OCU）同时复制到了本仓库 `docs/` 对应位置，避免只依赖快照。
+这些未提交文档已完整保存在 [`docs/migration/worktree-2026-12-30/`](docs/migration/worktree-2026-12-30/)；`MANIFEST.txt` 记录来源状态，`modified-docs.patch` 是两份已修改文档的差异。导入时曾把工作树版本复制到主文档目录；M2 重组后这些文档位于 `docs/legacy/`。
 
-## 历史导入方式
+## M1：历史与资产导入
 
-目标是从来源历史中保留云产品相关的开发过程，同时不把 HUD / 仪表 / Siri 的代码放进产品工作树。执行步骤：
+1. 从来源仓库克隆临时副本（原仓库不 fetch、不切换、不提交、不运行写操作）。
+2. 在临时副本中用 Git `filter-branch` 的 index filter 重写 `main`，只保留 [`tools/migration/filter_tree.py`](tools/migration/filter_tree.py) 中的路径。
+3. `--prune-empty` 去掉筛选后没有云产品变化的提交，保留作者、提交者和时间。
+4. 将筛选历史导入本仓库 `main`；将完整来源历史保存为冻结分支 `legacy/upstream-full`（指向来源提交 `409fd16...`）。
+5. 补充规则后重新筛选，纳入 `tools/shortcuts/` 和 `tools/tests/test_snapshot_check.py`。
 
-1. 从来源仓库克隆一个临时副本（原仓库不 fetch、不切换、不提交、不运行写操作）。
-2. 在临时副本中用 Git `filter-branch` 的 index filter 重写 `main`，只保留 [`tools/migration/filter_tree.py`](tools/migration/filter_tree.py) 中的路径。该脚本是筛选规则的唯一来源。
-3. 用 `--prune-empty` 去掉筛选后没有云产品文件变化的提交，保留原始作者、提交者、时间和提交说明。
-4. 将筛选历史导入本仓库 `main`；将完整来源历史以 `legacy/upstream-full` 分支保存在本仓库（指向来源提交 `409fd16...`）。
-5. 重新运行筛选时，把原先漏掉的 `tools/shortcuts/` 和 `tools/tests/test_snapshot_check.py` 补入规则后重建了筛选历史。
+导入结果：
 
-结果：
-
-- 筛选历史：106 个提交，导入提交为 `55dd708779a8bb31e983fa2a7e6f7d965285b5bf`，对应来源提交 `409fd16a57b3f6837eeb976c95529466fdaf6511`；加上迁移记录提交后 `main` 为 107 个提交。
+- 筛选历史：106 个提交，导入提交为 `55dd708779a8bb31e983fa2a7e6f7d965285b5bf`，对应来源提交 `409fd16...`。
+- 迁移基线提交：`34192e0 docs: establish standalone cloud migration baseline`。
 - `legacy/upstream-full`：289 个提交，原仓库完整 `main` 历史，冻结不再更新，不参与构建和发布。
-- 筛选历史哈希已改变（保留作者、日期和消息，但树不同）；对应原始提交可在 `legacy/upstream-full` 中按消息/日期查找。筛选脚本和源提交记录在此，后续如需逐条映射，可据二者生成。
+- 筛选历史哈希已改变；完整原提交和原哈希在冻结分支中。筛选脚本与来源提交记录在本文件，后续可据此逐条映射。
 
-导入的云产品代码/资源范围见 `tools/migration/filter_tree.py`，主要包括：
+导入的源路径范围（现已按 M2 布局迁移）：
 
 - `cloud/` 后端、PWA、部署、测试
 - `src/cloudsense/`、`src/cloudprobe/`
 - `USB/未选模块/VW_CloudProbe/`、`USB/未选模块/VW_CloudSense/`
-- `USB/Data/`、`USB/Meta/`、`USB/smartphone_env.awk`（安装底座）
-- `docs/10`–`docs/19` 云/网络设计文档、`docs/licenses/`、`docs/01`、R1/R3
-- `tools/configurator/cloud*.go`、`tools/cloudtouareg/`、`tools/cloud-check/`、`tools/shortcuts/`
+- `USB/Data/`、`USB/Meta/`、`USB/smartphone_env.awk`
+- `docs/10`–`docs/19`、`docs/01`、`docs/licenses/`、`docs/reference/R1`/`R3`
+- `tools/cloudtouareg/`、`tools/cloud-check/`、`tools/shortcuts/`
 - `src/touareg_netd/ota_util.h`、`ota_plan.h`、`ota_pubkey.h`、`ed25519_verify.h`
-- OTA 测试来源与 QNX/J9/脚本检查工具
-- `LICENSE`
+- QNX/J9/脚本检查工具、测试、`LICENSE`
 
-没有进入产品工作树的 HUD、仪表、Siri、语音控车、全屏 CarPlay 等代码只存在于冻结的完整历史分支中，不参与构建。原项目根目录完整 README 和历史文档未作为新产品 README；产品定位以本仓库 `README.md` 和 `docs/00` 为准。
+没有进入产品工作树的 HUD、仪表、Siri、语音控车、全屏 CarPlay 等代码只存在于冻结完整历史分支中，不参与构建。
 
 ## 未提交文档快照
 
@@ -61,37 +59,51 @@
 | `docs/12-众行家原厂链路与OBD替代评估.md` | 未跟踪版本 |
 | `docs/13-自建OCU落地方案.md` | 未跟踪版本 |
 
-## 迁移基线验证（2026-12-30）
+## M2：独立化（进行中）
+
+目录决策见 [ADR 0001](docs/adr/0001-product-layout-and-identity.md)。已完成：
+
+- 按规划 8.2 重组为 `apps/api`、`apps/web`、`edge/cloudsense`、`edge/cloudagent`、`edge/updater`、`edge/installer`、`edge/packages`、`deploy`、`docs/{product,architecture,adr,migration,legacy}`；旧 `cloud/`、`src/`、`USB/` 路径已移除。
+- 采集器全部换新产品身份：`VW_CTS`、`CloudTouaregSense.jar`、Bundle `CloudTouaregSense`、包/Activator `cloudtouareg.sense`、线程 `cloudtouareg-sense`；输出改为 `/tmp/cloudtouareg_snapshot.json` 与 `/tmp/cloudtouareg_probe.json`。
+- 采集器安装脚本改为在 102–119 中选择空闲 OSGi 槽位、升级复用自有槽位、只增删自己的条目；新增 7 项注册表隔离/保留 HUD/Siri/旧云模块测试。
+- 上传代理全部换新产品身份：`VW_CT`、`cloudtouareg-agent`、`agent.conf`、`/mnt/app/eso/bin/apps/cloudtouareg/`。源码删除旧 VoiceClimate `/snapshot` 回退、旧默认域名和 `local_host/local_port` 配置；缺失自有快照时按采集失败处理。
+- 上传代理的日志、缓冲、临时配置统一到 `cloudtouareg` 前缀；不再复制旧模块日志、不再检查旧 `.ota_pending`、不改动旧模块目录。
+- 旧的会打包 VoiceClimate 的 `build_usb.py`/`build_audit_usb.py`、旧 `tools/configurator/cloud*.go`、旧成对 OTA 测试已从产品树删除。
+- 新配置工具 [`edge/installer/cloudagent_configure.py`](edge/installer/cloudagent_configure.py) 以 Python 重写云配置生成和校验，不含 HUD 互斥逻辑，不默认写入旧域名。
+- 新增 [`edge/installer/build_usb.py`](edge/installer/build_usb.py)：只组装 `edge/packages/base`、`VW_CT`、`VW_CTS`，生成云端配置并附带许可证，不再调用旧配置器或打包 VoiceClimate。
+- Docker 在本机可用后，`cloudtouareg-agent` 已从新源码重编并通过 ABI 检查；不再只能使用迁入的旧二进制。
+
+仍待完成：
+
+1. `edge/updater/` 里仍是旧升级引擎来源：白名单仍含旧模块、路径和事务状态仍沿用 `/mnt/app/eso/bin/apps/.ota_*`；需要改成新产品自己的白名单、签名信任、事务目录与回滚测试。
+2. 独立 U 盘打包器可生成目录，但还没有在实车上完成“只装新产品 / HUD / Siri / HUD+Siri”的组合安装、卸载、后装/先装验收，也没有结论性的 DSI 双订阅资源测量。
+3. SaaS 身份、多租户、每设备凭证、后台队列/Worker、备份恢复等 M3/M4 工作尚未开始。
+4. 代理的 TLS 服务器证书校验仍沿用迁移基线的 `VERIFY_NONE`；生产发布前必须修复。
+
+## 验证记录
+
+### M1（原布局，作为历史基线）
+
+- 后端：**76 passed, 2 skipped**
+- 前端：**11 passed**，`vite build` 成功
+- QNX Shell、CloudProbe ABI、CloudSense J9 门禁：通过
+- OTA 主机单测 `test_ota.c`：通过
+- 依赖环境：当时 pip/npm 缓存权限异常，测试依赖从原项目已安装的 `.venv`/`node_modules` 复制到新仓库忽略目录；代码和构建在新仓库运行。该限制不影响源码独立性，但干净环境需要包源才能安装依赖。
+
+### M2（当前布局）
 
 | 检查 | 结果 |
 | --- | --- |
-| `cloud/.venv/bin/python -m pytest -q tests` | **76 passed, 2 skipped** |
-| `cd cloud/frontend && npm test` | **11 passed** |
-| `cd cloud/frontend && npm run build` | 成功，生成忽略的 `dist/` |
-| `python3 tools/check_qnx_sh.py USB/未选模块/VW_CloudProbe USB/未选模块/VW_CloudSense` | 5 个设备脚本通过 |
-| `python3 tools/check_qnx_sh.py --mode host src/cloudsense/build.sh` | 通过 |
-| `python3 tools/check_qnx_abi.py USB/未选模块/VW_CloudProbe/Update/cloudprobe` | 通过 |
-| `JDK8=... src/cloudsense/build.sh` + `check_j9_jar.py --pkg vwcs` | 源码重新编译通过，15 classes / 48.0 |
-| `cc -std=c99 -Wall -Wextra -Werror -I. tools/tests/test_ota.c` 并运行 | 全部通过 |
+| `cd apps/api && .venv/bin/python -m pytest -q tests` | **76 passed, 2 skipped** |
+| `cd apps/web && npm test && npm run build` | **11 passed**，构建成功 |
+| `python3 -m pytest -q edge/installer/tests tools/tests/test_cloudagent_install.py tools/tests/test_cloudsense_install.py tools/cloud-check/test_check.py` | **32 passed, 4 subtests passed** |
 | `python3 tools/tests/test_snapshot_check.py` | 通过 |
-| Python `compileall`（cloud/backend 与云工具） | 通过 |
-
-验证限制：
-
-- 当前环境的 pip/npm 缓存权限异常，依赖目录是从原项目已安装的 `.venv`/`node_modules` 复制到新仓库的忽略目录后运行测试；新仓库代码本身没有引用原仓库路径。依赖清单仍由 `cloud/requirements.txt` 和 `cloud/frontend/package-lock.json` 声明，干净环境需可用的包源才能重新安装。
-- 当前环境有 QNX 头文件目录但缺少 `touareg-qnx-build:local` Docker 镜像，因此本轮未从 `src/cloudprobe/cloudprobe.c` 重编 QNX 二进制；对迁入的发布二进制执行了 ABI 检查。
-- 本轮只验证迁移基线，不代表 M2 独立化或 M3 SaaS 已完成。
-
-## 下一步（M2）
-
-按 [`docs/01-独立拆出与共存清单.md`](docs/01-独立拆出与共存清单.md)：
-
-1. 去掉 `cloudprobe.c` 对旧 VoiceClimate `/snapshot` 的 HTTP 回退，换自有快照配置；
-2. 删除旧配置器的 HUD 互斥规则，拆出独立配置工具；
-3. 将模块名、应用目录、OSGi 包/符号名/槽位、临时文件、日志、缓冲、升级事务和密钥换成新产品标识；
-4. 给主机注册、卸载和升级脚本补上保留现有 HUD/Siri 槽位的测试；
-5. 以只装新产品和 HUD/Siri 组合矩阵做实车/台架验收；
-6. 在独立化通过后再进行 SaaS 身份/租户/每设备凭证改造。
+| `JDK8=... edge/cloudsense/build.sh` + J9 门禁 | 通过，`pkg=cloudtouareg.sense` |
+| `python3 edge/cloudagent/build.py` + ABI 门禁 | 从新源码编译并通过 |
+| `python3 tools/check_qnx_sh.py edge/packages/VW_CT edge/packages/VW_CTS` | 通过 |
+| `python3 tools/check_independence.py` | 通过（303 个运行文件；旧 relay/快捷指令与待改造升级引擎在检查输出中单独列出） |
+| `cc -std=c99 -Wall -Wextra -Werror -I. tools/tests/test_ota.c` | 通过（旧升级引擎待改造） |
+| 新代理二进制字符串检查 | 未命中 `cloudprobe`/`VoiceClimate`/`mytouareg`/`6001`/`cloudsense`/`probe.conf` 等旧标识 |
 
 ## 许可
 

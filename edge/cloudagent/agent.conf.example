@@ -1,0 +1,20 @@
+# CloudTouareg agent endpoint configuration (installed as agent.conf, mode 600).
+# Generate this file with edge/installer/cloudagent_configure.py. Never commit
+# a real token, VIN or location to this repository.
+cloud_host=cloud.example.com
+cloud_port=443
+use_tls=1
+run_uid=1065
+token=REPLACE_WITH_DEVICE_TOKEN
+interval=5
+local_snapshot_file=/tmp/cloudtouareg_snapshot.json
+bind_interface=ecm1
+
+# Optional: pin the TCP connect address for a hostname whose DNS is unreliable.
+# cloud_connect_host=203.0.113.10
+
+# Optional offline buffer. The agent auto-selects a writable
+# /fs/sda0|sdb0|usb0_0|usb1_0 -> <mount>/cloudtouareg_spool, otherwise uses
+# flat files in /tmp (RAM, cleared on reboot). Override only with a writable,
+# wear-safe directory.
+# spool_dir=/fs/sda0/cloudtouareg_spool

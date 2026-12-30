@@ -162,7 +162,7 @@ def main():
                 allow_no_gnu = True
             elif a in ("-h", "--help"):
                 print("Usage: check_qnx_abi.py [--allow-no-gnu-hash] [elf_path ...]")
-                print("  No args: verify all 8 repo release binaries.")
+                print("  No args: verify all product release binaries.")
                 print("  With paths: verify arbitrary QNX 6.6 ARMv7 executables / .so files.")
                 sys.exit(0)
             else:
@@ -172,14 +172,7 @@ def main():
 
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     targets = [
-        ("USB/未选模块/VW_HUD_3_CarPlayCluster/Update/cl_render", True, "cl_render", True),
-        ("USB/未选模块/VW_HUD_3_CarPlayCluster/Update/clusterd", True, "clusterd", True),
-        ("USB/未选模块/VW_HUD_3_CarPlayCluster/Update/cl_probe.so", False, "cl_probe.so", True),
-        ("USB/未选模块/VW_WiFi_Dev/Update/touareg_netd", True, "touareg_netd", True),
-        ("USB/未选模块/VW_FullScreenCarPlay/Update/vhpatch", True, "vhpatch", True),
-        ("USB/未选模块/VW_FullScreenCarLife/Update/vhpatch_carlife", True, "vhpatch_carlife", True),
-        ("USB/未选模块/VW_FullScreenCarLife/Update/carlife_probe.so", False, "carlife_probe.so", True),
-        ("USB/未选模块/VW_VoiceClimate/Update/vw_homekit", True, "vw_homekit", False),
+        ("edge/packages/VW_CT/Update/cloudtouareg-agent", True, "cloudtouareg-agent", True),
     ]
     errors = []
     for rel, is_exe, label, require_gnu_hash in targets:
@@ -207,7 +200,7 @@ def main():
             bad_gl = [s for s in info["undef"] if s.startswith("gl") and not s.startswith("global")]
             if bad_gl:
                 errors.append(f"{rel}: forbidden direct gl* undefined symbols: {bad_gl[:8]}")
-        if label in ("clusterd", "vw_homekit"):
+        if label in ("clusterd", "vw_homekit", "cloudtouareg-agent"):
             if not any("libsocket" in n for n in info["needed"]):
                 errors.append(f"{rel}: expected libsocket in DT_NEEDED ({info['needed']})")
         print(

@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "src/touareg_netd/ota_util.h"
+#include "edge/updater/ota_util.h"
 
 static void unhex(const char *h, uint8_t *out, size_t n) {
     for (size_t i = 0; i < n; i++) {

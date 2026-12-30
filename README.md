@@ -1,49 +1,68 @@
 # 云·途锐（独立产品仓库）
 
-本仓库是“云·途锐”独立产品的迁移与新实现基线。产品目标：车机自带只读采集，自主上报，车主通过云端 PWA 查看车辆状态、行程与提醒；原项目的 HUD、仪表、Siri 等能力不是本产品的前置条件。
+本仓库是“云·途锐”独立产品的迁移与实现仓库。产品目标：车机自带只读采集，自主上报，车主通过云端 PWA 查看车辆状态、行程与提醒；原项目的 HUD、仪表、Siri 等能力不是本产品的前置条件。
 
-> **当前状态：迁移基线（M1），不是可对外发布的独立安装包。**  
-> 已完整导入原云产品源码、车机模块、安装底座、云配置规则和签名升级引擎的来源；原项目带来的旧数据源、互斥规则、共享升级事务和旧路径/端口仍处于待拆状态，将在 M2 独立化中移除。不要用当前工作树直接打包给车主安装。
+> **当前状态：迁移基线 M1 已完成，M2 独立化进行中，尚不是可发布的独立安装包。**
+> 目录、采集器、上传代理、配置工具、独立 U 盘打包器和安装脚本已切换到新产品身份；升级引擎的模块白名单/事务路径改造、实车“与 HUD/Siri 同装”共存验收和 SaaS 租户改造仍待完成。不要用当前工作树直接打包给车主安装。
 
-## 现在仓库里有什么
+## 目录
 
-- `cloud/`：FastAPI 后端、PostgreSQL/Compose 部署、React/Vite PWA 和测试（原云产品行为基线）。
-- `src/cloudsense/`：J9/OSGi 低功耗订阅式只读 DSI 采集器及测试。
-- `src/cloudprobe/`：QNX ARMv7 上传代理、mbedTLS 和构建脚本。
-- `USB/`：云模块安装/开机脚本与 ModKit/安装底座基础文件。
-- `src/touareg_netd/ota_*.h`、`ed25519_verify.h`、`tools/tests/test_ota*.c`：升级引擎的迁入来源，尚待改造成独立更新组件。
-- `docs/00-产品规划.md`、`docs/01-独立拆出与共存清单.md`：产品、独立拆出、共存与验收路线。
-- `docs/10-云·途锐.md` 等：迁入的云产品设计/问题记录。
-- `legacy/upstream-full` 分支：冻结的原仓库完整历史（来源提交 `409fd16`），只用于追溯，不用于构建。
-- `MIGRATION.md`：迁移来源、路径筛选、未提交文档快照和验证记录。
+```text
+apps/
+  api/                  # FastAPI 后端（backend/）与测试（tests/）
+  web/                  # React/Vite PWA
+  worker/               # 后续独立后台任务
+contracts/              # 后续遥测/API 合同
+edge/
+  cloudsense/           # CloudTouaregSense：J9/DSI 只读采集器
+  cloudagent/           # QNX ARMv7 上传代理
+  updater/              # 签名升级引擎来源（仍待独立化改造）
+  installer/            # 独立配置/安装工具
+  packages/             # VW_CT / VW_CTS 车机模块与安装底座
+deploy/                 # Docker、Compose、发布打包
+docs/                   # 产品、架构、ADR、迁移与历史文档
+tools/                  # 门禁、测试和迁移工具
+```
 
 ## 已确认的产品边界
 
 - 暂不收费，不做计费。
-- 自建部署只是同一套多租户架构的“一个租户、一个账号”实例，不另设自建分支。
-- 当前采集是低功耗常驻订阅 + 事件回调，不是 30 秒定时全量探测；CarPlay 不承担遥测采集或云端联网。
+- 自建部署是同一套多租户架构的“一个租户、一个账号”实例，不另设自建分支。
+- 当前采集是低功耗常驻订阅 + 事件回调；CarPlay 不承担遥测采集或云端联网。
 - 升级只走方案 A：云端记录指令，车机主动拉取；PWA 不直连车机控制台，只升级本系统安装的模块。
 - 与已安装的 HUD / 仪表 / Siri 共存：不覆盖、不依赖、不读写对方文件、端口或升级状态。
 
-## 基线验证
+## M2 已落地的独立化内容
 
-在 2026-12-30 的迁移基线上：
+- 采集模块改为 `VW_CTS`，JAR 为 `CloudTouaregSense.jar`，包/Activator 为 `cloudtouareg.sense`；安装器只增删自己的 OSGi 条目，在 102–119 中寻找空闲槽位并优先复用已有自有槽位。
+- 上传代理改为 `VW_CT` / `cloudtouareg-agent`。源码中已删除旧 VoiceClimate `/snapshot` 回退、旧默认域名、80/6001 本地接口配置；只读取 `/tmp/cloudtouareg_snapshot.json`，使用自己的配置、日志、缓冲和 `/tmp` 文件。
+- 旧的 8080 本地升级白名单/全局 `.ota_*` 事务不再由上传代理读写；独立升级引擎位于 `edge/updater/`，仍需改造后才能接入升级链路。
+- 云配置生成由独立的 [`edge/installer/cloudagent_configure.py`](edge/installer/cloudagent_configure.py) 完成；旧配置器和会打包 VoiceClimate 的 U 盘构建脚本已从产品树移除。
+- [`edge/installer/build_usb.py`](edge/installer/build_usb.py) 可以只用新产品模块和安装底座生成独立 U 盘目录，不再经过旧配置器。
+- 未提交的迁移文档、历史设计和完整来源提交保存在 `docs/migration/`、`docs/legacy/` 与冻结分支 `legacy/upstream-full`。
+- 原仓库未改动；所有构建、测试、提交都在本仓库进行。
 
-- 后端：`76 passed, 2 skipped`（`cloud/` 下使用原依赖环境运行）。
+## 验证
+
+当前目录布局下的结果：
+
+- 后端：`76 passed, 2 skipped`（`apps/api` 使用忽略目录中的依赖环境运行）。
 - 前端：`11 passed`，`vite build` 成功。
-- 车机脚本：QNX Shell 检查通过；CloudProbe ABI 通过；CloudSense 源码重编译后 J9 门禁通过。
-- OTA 引擎主机单测 `test_ota.c`：通过。
-- CloudProbe 的 QNX 交叉编译未在本轮执行（当前环境没有对应 Docker 构建镜像）；迁入的已发布二进制通过 ABI 检查。
+- 安装/配置/打包/工具测试：`32 passed, 4 subtests passed`。
+- 运行时独立性扫描：`python3 tools/check_independence.py` 通过（303 个运行文件）；旧 relay/快捷指令和待改造升级引擎被明确列为非默认链路。
+- 车机脚本：QNX Shell 门禁通过；`cloudtouareg-agent` 通过 ARMv7 ABI 检查并可在新布局中重新编译；`CloudTouaregSense` 通过 J9 门禁。
+- OTA 引擎主机单测 `tools/tests/test_ota.c`：通过（测试对象仍是待改造的旧升级引擎来源）。
 
-更细的验证环境限制见 `MIGRATION.md`。依赖包为运行测试从本地缓存复制到忽略目录，代码与构建均在新仓库内运行，未改动原项目。
+完整迁移来源与剩余项见 [`MIGRATION.md`](MIGRATION.md)；目录决策见 [`docs/adr/0001-product-layout-and-identity.md`](docs/adr/0001-product-layout-and-identity.md)。
 
 ## 入口
 
-- [产品规划](docs/00-产品规划.md)
-- [独立拆出与共存清单](docs/01-独立拆出与共存清单.md)
+- [文档导航](docs/README.md)
+- [产品规划](docs/product/00-产品规划.md)
+- [独立拆出与共存清单](docs/migration/01-独立拆出与共存清单.md)
+- [QNX 开发基线](docs/architecture/qnx-debug-baseline.md)
 - [迁移记录](MIGRATION.md)
-- [车机调试环境基线](docs/01-调试环境与工具.md)
 
 ## 来源与许可
 
-本仓库包含从 `jenawant-rgb/touareg-cn-carplay-mods` 迁移的云产品相关内容，原项目署名、许可证和第三方声明必须保留。当前按非商业免费项目规划；不要移除或弱化 `LICENSE`、`docs/licenses/` 中的许可信息。
+本仓库包含从 `jenawant-rgb/touareg-cn-carplay-mods` 迁移的云产品相关内容。原项目的许可证、作者署名、附加条款和第三方声明必须保留，不能删除或弱化；见根目录 `LICENSE` 与 `docs/licenses/`。当前按非商业免费项目规划。

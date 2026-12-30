@@ -3,8 +3,8 @@
 tools/check_qnx_sh.py — 途锐 MH2p (QNX 6.6) 车机脚本与宿主侧 SSH 部署脚本硬门禁（纯 Python 3 零外部依赖）
 
 核查范围：
-  1. 无参运行：自动校验仓库内全部车机端脚本（USB/**/*.sh、tools/shop-recovery/VW_*/**/*.sh）
-     与仓库宿主侧 SSH 推车脚本（tools/deploy_eth.sh）；
+  1. 无参运行：自动校验仓库内全部车机端脚本（edge/packages/**/*.sh 等）
+     与仓库宿主侧构建脚本（edge/cloudsense/build.sh）；
   2. 传入任意文件/目录参数：按 --mode auto|qnx|host 自动分类并校验（适用于主仓及任意独立实验目录）；
   3. --self-test：运行内置正反例回归自测，校验拦截器自身无退化。
 
@@ -502,7 +502,7 @@ def check_qnx_script(path: str, raw: bytes, txt: str):
 
 def detect_mode(path: str, txt: str) -> str:
     norm = path.replace("\\", "/")
-    if "/USB/" in norm or norm.startswith("USB/") or "/VW_Shop" in norm:
+    if "/edge/packages/" in norm or norm.startswith("edge/packages/") or "/VW_Shop" in norm:
         return "qnx"
     if re.search(r"(?:^|[|;&$(`\s])(?:ssh|scp)\b", txt, re.M) and any(m in txt for m in HOST_CAR_MARKERS):
         return "host"
@@ -511,24 +511,15 @@ def detect_mode(path: str, txt: str) -> str:
 
 def collect_default_targets(repo: str):
     targets = []
-    usb_dir = os.path.join(repo, "USB")
-    if os.path.isdir(usb_dir):
-        for root, _, fs in os.walk(usb_dir):
+    packages_dir = os.path.join(repo, "edge", "packages")
+    if os.path.isdir(packages_dir):
+        for root, _, fs in os.walk(packages_dir):
             for f in sorted(fs):
                 if f.endswith(".sh"):
                     targets.append((os.path.join(root, f), "qnx"))
-    shop_dir = os.path.join(repo, "tools", "shop-recovery")
-    if os.path.isdir(shop_dir):
-        for root, _, fs in os.walk(shop_dir):
-            rel_sub = os.path.relpath(root, shop_dir).replace("\\", "/")
-            if not rel_sub.startswith("VW_"):
-                continue
-            for f in sorted(fs):
-                if f.endswith(".sh"):
-                    targets.append((os.path.join(root, f), "qnx"))
-    deploy_eth = os.path.join(repo, "tools", "deploy_eth.sh")
-    if os.path.isfile(deploy_eth):
-        targets.append((deploy_eth, "host"))
+    build_script = os.path.join(repo, "edge", "cloudsense", "build.sh")
+    if os.path.isfile(build_script):
+        targets.append((build_script, "host"))
     return targets
 
 
