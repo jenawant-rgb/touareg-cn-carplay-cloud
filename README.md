@@ -3,7 +3,7 @@
 本仓库是“云·途锐”独立产品的迁移与实现仓库。产品目标：车机自带只读采集，自主上报，车主通过云端 PWA 查看车辆状态、行程与提醒；原项目的 HUD、仪表、Siri 等能力不是本产品的前置条件。
 
 > **当前状态：迁移基线 M1 已完成，M2 独立化进行中，尚不是可发布的独立安装包。**
-> 目录、采集器、上传代理、配置工具、独立 U 盘打包器和安装脚本已切换到新产品身份；升级引擎的模块白名单/事务路径改造、实车“与 HUD/Siri 同装”共存验收和 SaaS 租户改造仍待完成。不要用当前工作树直接打包给车主安装。
+> 目录、采集器、上传代理、配置工具、独立 U 盘打包器、安装脚本和升级核心已切换到新产品身份。升级核心尚未接入云端指令/驻车流程，量产签名公钥尚未注入；实车共存验收、TLS 证书校验和 SaaS 租户改造仍待完成。不要用当前工作树直接打包给车主安装。
 
 ## 目录
 
@@ -16,7 +16,7 @@ contracts/              # 后续遥测/API 合同
 edge/
   cloudsense/           # CloudTouaregSense：J9/DSI 只读采集器
   cloudagent/           # QNX ARMv7 上传代理
-  updater/              # 签名升级引擎来源（仍待独立化改造）
+  updater/              # 独立签名升级核心（自有无旧组件白名单/信任表/事务目录）
   installer/            # 独立配置/安装工具
   packages/             # VW_CT / VW_CTS 车机模块与安装底座
 deploy/                 # Docker、Compose、发布打包
@@ -36,7 +36,7 @@ tools/                  # 门禁、测试和迁移工具
 
 - 采集模块改为 `VW_CTS`，JAR 为 `CloudTouaregSense.jar`，包/Activator 为 `cloudtouareg.sense`；安装器只增删自己的 OSGi 条目，在 102–119 中寻找空闲槽位并优先复用已有自有槽位。
 - 上传代理改为 `VW_CT` / `cloudtouareg-agent`。源码中已删除旧 VoiceClimate `/snapshot` 回退、旧默认域名、80/6001 本地接口配置；只读取 `/tmp/cloudtouareg_snapshot.json`，使用自己的配置、日志、缓冲和 `/tmp` 文件。
-- 旧的 8080 本地升级白名单/全局 `.ota_*` 事务不再由上传代理读写；独立升级引擎位于 `edge/updater/`，仍需改造后才能接入升级链路。
+- 升级核心的模块白名单只允许 `cloudtouareg-agent` 与 `CloudTouaregSense.jar`；事务/版本路径在 `cloudtouareg/.update` 与 `cloudtouareg/ota_version`，旧 HUD/Siri 成对检查、弹窗特例、退役开关清理和免签调试开关已删除；旧官方公钥表已换成两个未启用的新产品密钥槽。升级核心尚未接入云端指令传输。
 - 云配置生成由独立的 [`edge/installer/cloudagent_configure.py`](edge/installer/cloudagent_configure.py) 完成；旧配置器和会打包 VoiceClimate 的 U 盘构建脚本已从产品树移除。
 - [`edge/installer/build_usb.py`](edge/installer/build_usb.py) 可以只用新产品模块和安装底座生成独立 U 盘目录，不再经过旧配置器。
 - 未提交的迁移文档、历史设计和完整来源提交保存在 `docs/migration/`、`docs/legacy/` 与冻结分支 `legacy/upstream-full`。
@@ -49,9 +49,9 @@ tools/                  # 门禁、测试和迁移工具
 - 后端：`76 passed, 2 skipped`（`apps/api` 使用忽略目录中的依赖环境运行）。
 - 前端：`11 passed`，`vite build` 成功。
 - 安装/配置/打包/工具测试：`32 passed, 4 subtests passed`。
-- 运行时独立性扫描：`python3 tools/check_independence.py` 通过（303 个运行文件）；旧 relay/快捷指令和待改造升级引擎被明确列为非默认链路。
+- 运行时独立性扫描：`python3 tools/check_independence.py` 通过（306 个运行文件）；旧 relay/快捷指令被明确列为非默认链路。
 - 车机脚本：QNX Shell 门禁通过；`cloudtouareg-agent` 通过 ARMv7 ABI 检查并可在新布局中重新编译；`CloudTouaregSense` 通过 J9 门禁。
-- OTA 引擎主机单测 `tools/tests/test_ota.c`：通过（测试对象仍是待改造的旧升级引擎来源）。
+- 升级核心主机单测 `tools/tests/test_updater.c`：通过（签名/错钥匙/篡改/旧模块拒绝、安装回滚与事务目录隔离）。
 
 完整迁移来源与剩余项见 [`MIGRATION.md`](MIGRATION.md)；目录决策见 [`docs/adr/0001-product-layout-and-identity.md`](docs/adr/0001-product-layout-and-identity.md)。
 

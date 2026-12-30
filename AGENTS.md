@@ -15,7 +15,7 @@
 3. 安装和卸载只增删自己的条目；在已装 HUD/仪表/Siri 的车辆上不得改动对方的文件、配置、槽位和升级状态。
 4. 旧模块迁移、恢复和来源说明只能放在显式标记的迁移/参考路径，不能进入默认运行路径或发布包。
 5. 旧产品许可证、作者署名、附加条款和来源说明必须保留；不能把“独立产品”实现成删除版权信息。
-6. 运行时、安装或打包改动后运行 `python3 tools/check_independence.py`。当前仅 `relay.py`、`import_snapshot.py`、`tools/shortcuts/` 和待改造的 `edge/updater/` 被列为历史/未完成项；新增默认运行代码不能命中旧模块、旧域名或旧端点。
+6. 运行时、安装或打包改动后运行 `python3 tools/check_independence.py`。当前仅 `relay.py`、`import_snapshot.py`、`tools/shortcuts/` 被列为历史/非默认链路；新增默认运行代码不能命中旧模块、旧域名或旧端点。
 
 ## 3. 车机开发门禁
 
@@ -24,6 +24,7 @@
 3. 车机或部署 Shell 提交前运行 `python3 tools/check_qnx_sh.py <路径>`；宿主机构建脚本按实际类型使用合适的 mode。
 4. Java 1.4/J9 产物提交前运行 `python3 tools/check_j9_jar.py --pkg cloudtouareg.sense <jar>`（采集器）；其它新产品 Bundle 使用各自独立包名，不能再用 `vwcs`。
 5. 不得为了消除检查告警而删除旧产品许可证或来源注释；修检查或更新检查规则必须保留真实约束。
+6. 修改升级核心后运行 `cc -std=c99 -Wall -Wextra -Werror -I. tools/tests/test_updater.c -o /tmp/test_updater && /tmp/test_updater`，并确认旧模块/旧公钥/旧 `.ota_*` 状态不会被接受或写入。
 
 ## 4. 升级与数据边界
 
@@ -34,4 +35,4 @@
 
 ## 5. 当前阶段
 
-本仓库目前是 M1 迁移基线之后的 M2 独立化阶段。目录已按 `apps/`、`edge/`、`tools/`、`deploy/` 落地；采集器、上传代理、配置工具和安装脚本已切换到新产品身份。升级引擎的白名单/事务目录、完整 U 盘打包器和实车共存验收还未完成，详见 [`docs/migration/01-独立拆出与共存清单.md`](docs/migration/01-独立拆出与共存清单.md)。任何“迁移自原项目”的行为等价值得保留，但不能把它当作最终独立产品完成。
+本仓库目前是 M1 迁移基线之后的 M2 独立化阶段。目录已按 `apps/`、`edge/`、`tools/`、`deploy/` 落地；采集器、上传代理、配置工具、安装脚本和升级核心均已切换到新产品身份。升级核心尚未接入云端指令/驻车执行，量产签名公钥未注入，实车共存验收、TLS 证书校验和 SaaS 改造还未完成，详见 [`docs/migration/01-独立拆出与共存清单.md`](docs/migration/01-独立拆出与共存清单.md)。任何“迁移自原项目”的行为等价值得保留，但不能把它当作最终独立产品完成。

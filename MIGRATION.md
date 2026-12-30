@@ -72,10 +72,11 @@
 - 新配置工具 [`edge/installer/cloudagent_configure.py`](edge/installer/cloudagent_configure.py) 以 Python 重写云配置生成和校验，不含 HUD 互斥逻辑，不默认写入旧域名。
 - 新增 [`edge/installer/build_usb.py`](edge/installer/build_usb.py)：只组装 `edge/packages/base`、`VW_CT`、`VW_CTS`，生成云端配置并附带许可证，不再调用旧配置器或打包 VoiceClimate。
 - Docker 在本机可用后，`cloudtouareg-agent` 已从新源码重编并通过 ABI 检查；不再只能使用迁入的旧二进制。
+- 升级核心改为只允许 `cloudtouareg-agent` 与 `CloudTouaregSense.jar`；删除旧 HUD/Siri 成对检查、弹窗特例、退役开关清理、`ota_plan.h` 旧本地控制台规划器和免签调试开关；事务状态/版本改为 `cloudtouareg/.update` 与 `cloudtouareg/ota_version`，旧官方密钥已移除并换成两个未启用的自有密钥槽。新增 `test_updater.c` 覆盖旧模块拒绝、签名/错钥匙/篡改拒绝、安装/回滚和状态隔离。
 
 仍待完成：
 
-1. `edge/updater/` 里仍是旧升级引擎来源：白名单仍含旧模块、路径和事务状态仍沿用 `/mnt/app/eso/bin/apps/.ota_*`；需要改成新产品自己的白名单、签名信任、事务目录与回滚测试。
+1. 升级核心尚未接入云端指令传输、驻车/车速条件确认和车端执行流程；量产签名公钥未注入（当前两个槽位都未启用，因此默认拒绝所有升级包；测试使用专用测试钥匙）。
 2. 独立 U 盘打包器可生成目录，但还没有在实车上完成“只装新产品 / HUD / Siri / HUD+Siri”的组合安装、卸载、后装/先装验收，也没有结论性的 DSI 双订阅资源测量。
 3. SaaS 身份、多租户、每设备凭证、后台队列/Worker、备份恢复等 M3/M4 工作尚未开始。
 4. 代理的 TLS 服务器证书校验仍沿用迁移基线的 `VERIFY_NONE`；生产发布前必须修复。
@@ -101,8 +102,8 @@
 | `JDK8=... edge/cloudsense/build.sh` + J9 门禁 | 通过，`pkg=cloudtouareg.sense` |
 | `python3 edge/cloudagent/build.py` + ABI 门禁 | 从新源码编译并通过 |
 | `python3 tools/check_qnx_sh.py edge/packages/VW_CT edge/packages/VW_CTS` | 通过 |
-| `python3 tools/check_independence.py` | 通过（303 个运行文件；旧 relay/快捷指令与待改造升级引擎在检查输出中单独列出） |
-| `cc -std=c99 -Wall -Wextra -Werror -I. tools/tests/test_ota.c` | 通过（旧升级引擎待改造） |
+| `python3 tools/check_independence.py` | 通过（306 个运行文件；旧 relay/快捷指令在检查输出中单独列出） |
+| `cc -std=c99 -Wall -Wextra -Werror -I. tools/tests/test_updater.c` | 通过（签名、旧模块拒绝、安装、回滚、独立状态目录） |
 | 新代理二进制字符串检查 | 未命中 `cloudprobe`/`VoiceClimate`/`mytouareg`/`6001`/`cloudsense`/`probe.conf` 等旧标识 |
 
 ## 许可

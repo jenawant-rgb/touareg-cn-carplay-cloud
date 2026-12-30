@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
- * ota_util.h — Pure-C SHA-256, allowlisted POSIX tar offline OTA installer/rollback,
- * and sanitized diagnostic bundle helper for touareg_netd (MH2p QNX 6.6 ARMv7).
+ * ota_util.h — Pure-C SHA-256, allowlisted POSIX tar updater/rollback for the
+ * CloudTouareg edge modules (MH2p QNX 6.6 ARMv7).
  *
  * Copyright (c) 2026 a78c7 (https://github.com/a78c7/touareg-cn-carplay-mods)
  * Licensed under PolyForm Noncommercial License 1.0.0 + LICENSE.ADDITIONAL-TERMS.md
@@ -23,6 +23,9 @@
 
 #include "ed25519_verify.h"
 #include "ota_pubkey.h"
+
+#define OTA_STATE_DIR_REL "eso/bin/apps/cloudtouareg/.update"
+#define OTA_VERSION_REL "eso/bin/apps/cloudtouareg/ota_version"
 
 /* ==================== Minimal Pure-C SHA-256 (FIPS 180-4) ==================== */
 
@@ -135,74 +138,12 @@ typedef struct {
 } ota_slot_t;
 
 static const ota_slot_t OTA_ALLOWLIST[] = {
-    { "cl_render",          "eso/bin/apps/cluster/cl_render",      0755 },
-    { "clusterd",           "eso/bin/apps/cluster/clusterd",       0755 },
-    { "cl_probe.so",        "eso/bin/apps/cluster/cl_probe.so",    0755 },
-    { "touareg_netd",       "eso/bin/apps/wifi_dev/touareg_netd",  0755 },
-    { "VWClusterNav_v6.jar","eso/hmi/lsd/jars/VWClusterNav_v6.jar",0644 },
-    { "VWPopupFilter.jar",  "eso/hmi/lsd/jars/VWPopupFilter.jar",  0644 },
-    { "VWVoiceClimate.jar","eso/hmi/lsd/jars/VWVoiceClimate.jar",0644 },
-    { "vw_homekit",        "eso/bin/vw_homekit",                 0755 },
+    { "cloudtouareg-agent",   "eso/bin/apps/cloudtouareg/cloudtouareg-agent", 0755 },
+    { "CloudTouaregSense.jar","eso/hmi/lsd/jars/CloudTouaregSense.jar",        0644 },
     { NULL, NULL, 0 }
 };
 
 #define OTA_MAX_SLOTS (sizeof(OTA_ALLOWLIST) / sizeof(OTA_ALLOWLIST[0]))
-
-/* 已退役的历史 A/B 排查及旧版方向盘按键标志文件白名单（无 8080 UI 入口，OTA 落盘及开机迁移自动清理防残留污染；
- * 绝不纳入仍在 8080 UI 使用或用户自主配置的现役开关，如 v23_rate10 / v23_fps20 /
- * v23_mode / v23_idle / dash_overlay / offroad_auto / v23_rate60 / v23_no_white_shield / auto_ss_off / turn_360_on / radar_360_on /
- * siri_short / disable / safe_mode） */
-static const char *const OTA_RETIRED_CLUSTER_FLAGS[] = {
-    "v23_always_clear",
-    "v23_gl_finish",
-    "v23_no_gl_finish",
-    "v23_map_rgba32",
-    "v23_force_zerocopy",
-    "v23_no_zerocopy",
-    "v23_map_roi",
-    "v23_nvwsi_fifo",
-    "v23_no_nvwsi_fifo",
-    "v23_no_fifo",
-    "v23_force_vis0",
-    "v23_keep_vis1",
-    "gles60_mode",
-    "zoom_flip",
-    "switch_off",
-    "ud_theme",
-    NULL
-};
-
-/* 清理 cluster/ 目录下已退役的历史排查开关，返回实际删除的文件数；
- * 若老版本（v24.x）同时开启了 v23_mode 与旧版 gles60_mode 且尚未建立 v23_idle，
- * 在删除 gles60_mode 前静默迁移生成 v23_idle（Issue #32），确保无流待机皮肤平滑过渡不丢失。 */
-static int ota_cleanup_retired_flags(const char *app_root) {
-    if (!app_root || !app_root[0]) return 0;
-    {
-        char p_v23[512], p_old[512], p_idle[512];
-        int n1 = snprintf(p_v23, sizeof(p_v23), "%s/eso/bin/apps/cluster/v23_mode", app_root);
-        int n2 = snprintf(p_old, sizeof(p_old), "%s/eso/bin/apps/cluster/gles60_mode", app_root);
-        int n3 = snprintf(p_idle, sizeof(p_idle), "%s/eso/bin/apps/cluster/v23_idle", app_root);
-        if (n1 > 0 && (size_t)n1 < sizeof(p_v23) &&
-            n2 > 0 && (size_t)n2 < sizeof(p_old) &&
-            n3 > 0 && (size_t)n3 < sizeof(p_idle) &&
-            access(p_v23, F_OK) == 0 &&
-            access(p_old, F_OK) == 0 &&
-            access(p_idle, F_OK) != 0) {
-            int ifd = open(p_idle, O_WRONLY | O_CREAT | O_EXCL, 0644);
-            if (ifd >= 0) close(ifd);
-        }
-    }
-    int removed = 0;
-    for (int i = 0; OTA_RETIRED_CLUSTER_FLAGS[i]; i++) {
-        char path[512];
-        int n = snprintf(path, sizeof(path), "%s/eso/bin/apps/cluster/%s",
-                         app_root, OTA_RETIRED_CLUSTER_FLAGS[i]);
-        if (n > 0 && (size_t)n < sizeof(path) && unlink(path) == 0) {
-            removed++;
-        }
-    }
-    return removed;
-}
 
 static int ota_copy_atomic(const char *src, const char *dst, mode_t mode) {
     int sfd = open(src, O_RDONLY);
@@ -374,7 +315,7 @@ static int ota_verify_sig_with_keys(const uint8_t sig_raw[64],
 
 /* 阶段 1（纯内存零写 eMMC 验签与完整性校验）：
  *   - Pass 1：校验 tar 头校验和、禁止目录/符号链接/路径穿越/白名单外/重复项，读取元数据到内存；
- *   - Pass 1.5：校验多槽 Ed25519 签名（或本机 allow_unsigned_ota 调试标记）、manifest 非空无 NUL、
+ *   - Pass 1.5：强制校验多槽 Ed25519 签名（不支持本机免签调试标记）、manifest 非空无 NUL、
  *               version.txt SHA-256 及各白名单组件哈希存在性；
  *   - Pass 1.6：在内存中流式校验每个待装组件的 SHA-256（全程 0 字节写入 eMMC，且不删除 tar_path）。
  * 返回 0 表示通过（若 out_meta 非 NULL 则回填解析出的元数据）；失败返回负错误码。 */
@@ -494,27 +435,23 @@ static int ota_verify_tar_internal(const char *app_root, const char *tar_path,
     if (!err && meta->count_files == 0) { snprintf(msg, msz, "升级包中无任何可更新组件"); err = -15; }
     if (!err && (!has_manifest || meta->manifest_len == 0)) { snprintf(msg, msz, "升级包缺少 manifest.sha256 校验清单"); err = -16; }
 
-    /* Pass 1.5: 多槽 Ed25519 验签 + manifest / version.txt 完整性校验（0 字节写 eMMC） */
+    /* Pass 1.5: 多槽 Ed25519 验签 + manifest / version.txt 完整性校验（0 字节写 eMMC）。
+       The product never accepts unsigned developer packages; there is no
+       remote or filesystem bypass flag. */
     if (!err) {
-        char dev_flag[384];
-        snprintf(dev_flag, sizeof(dev_flag), "%s/eso/bin/apps/wifi_dev/allow_unsigned_ota", app_root);
-        struct stat dst_dev;
-        int allow_unsigned = (stat(dev_flag, &dst_dev) == 0 && S_ISREG(dst_dev.st_mode));
-        if (!allow_unsigned || has_sig) {
-            uint8_t sig_raw[64];
-            if (!has_sig || sig_len == 0) {
-                snprintf(msg, msz, "升级包缺少官方 Ed25519 签名（manifest.sha256.sig）");
-                err = -21;
-            } else if (ota_parse_sig_hex(sig_txt, sig_len, sig_raw) != 0) {
-                snprintf(msg, msz, "升级包签名格式非法");
-                err = -22;
-            } else if (ota_verify_sig_with_keys(sig_raw, (const uint8_t *)meta->manifest,
-                                                meta->manifest_len, keys, nkeys) != 0) {
-                snprintf(msg, msz, "升级包 Ed25519 签名校验失败（非官方包或已被篡改）");
-                err = -23;
-            } else {
-                meta->signed_ok = 1;
-            }
+        uint8_t sig_raw[64];
+        if (!has_sig || sig_len == 0) {
+            snprintf(msg, msz, "升级包缺少可信 Ed25519 签名（manifest.sha256.sig）");
+            err = -21;
+        } else if (ota_parse_sig_hex(sig_txt, sig_len, sig_raw) != 0) {
+            snprintf(msg, msz, "升级包签名格式非法");
+            err = -22;
+        } else if (ota_verify_sig_with_keys(sig_raw, (const uint8_t *)meta->manifest,
+                                            meta->manifest_len, keys, nkeys) != 0) {
+            snprintf(msg, msz, "升级包 Ed25519 签名校验失败（非可信包或已被篡改）");
+            err = -23;
+        } else {
+            meta->signed_ok = 1;
         }
     }
     if (!err && memchr(meta->manifest, '\0', meta->manifest_len) != NULL) {
@@ -626,7 +563,7 @@ static int ota_verify_tar_internal(const char *app_root, const char *tar_path,
 }
 
 /* 独立公开接口：在内存盘完成 tar 结构、双槽 Ed25519 签名、manifest 与逐文件 SHA-256 校验，
- * 全程 0 字节写入 eMMC 且不删除 tar_path，供 touareg_netd 在 mount_app_rw() 前先验签。 */
+ * 全程 0 字节写入 eMMC 且不删除 tar_path，供云代理在写入升级事务前先验签。 */
 OTA_MAYBE_UNUSED static int ota_verify_tar_with_keys(const char *app_root, const char *tar_path,
                                                      const ota_pubkey_slot_t *keys, size_t nkeys,
                                                      char *msg, size_t msz) {
@@ -641,63 +578,9 @@ OTA_MAYBE_UNUSED static int ota_verify_tar_with_keys(const char *app_root, const
     return rc;
 }
 
-/* Append-only slot indices preserve the six-member legacy TAR layout. */
-enum { OTA_VOICE = 6, OTA_HOME = 7 };
-static int ota_installed(const char *root, int idx) {
-    char path[512];
-    int n=snprintf(path,sizeof(path),"%s/%s",root,OTA_ALLOWLIST[idx].rel_dst);
-    struct stat st;
-    return n>0 && (size_t)n<sizeof(path) && !lstat(path,&st) && S_ISREG(st.st_mode) && st.st_size>0;
-}
-
-/* Never replace slot 99 if files are left over from an interrupted or third-party install. */
-static int ota_voice_registered(const char *root) {
-    char path[512], line[2048];
-    snprintf(path,sizeof(path),"%s/eso/hmi/lsd/config/bundles.properties",root);
-    FILE *fp=fopen(path,"r");
-    if (!fp) return 0;
-    int name=0, activator=0, startup=0, bad=0;
-    while (fgets(line,sizeof(line),fp)) {
-        if (!strchr(line,'\n') && !feof(fp)) { bad=1; break; }
-        char *w=line;
-        for (const char *r=line; *r; r++) if (!isspace((unsigned char)*r)) *w++=*r;
-        *w=0;
-        if (!strncmp(line,"Bundle.Name.99=",15)) {
-            name++;
-            if (strcmp(line+15,"VWVoiceClimate") && strcmp(line+15,"VWVoiceClimate.jar")) bad=1;
-        } else if (!strncmp(line,"Bundle.Activator.99=",20)) {
-            activator++;
-            if (strcmp(line+20,"vwvc.Activator")) bad=1;
-        } else if (!strncmp(line,"Bundle.Startup.Lateload=",24)) {
-            const char *v=line+24;
-            while (*v) {
-                size_t len=strcspn(v,",");
-                if (len==2 && v[0]=='9' && v[1]=='9') startup++;
-                v+=len;
-                if (*v) v++;
-            }
-        }
-    }
-    if (ferror(fp)) bad=1;
-    fclose(fp);
-    return !bad && name==1 && activator==1 && startup==1;
-}
-
-static int ota_pair_ready(const char *root) {
-    return ota_installed(root,OTA_VOICE) && ota_installed(root,OTA_HOME) && ota_voice_registered(root);
-}
-
-static int ota_pair_check(const char *root, const int *present, char *msg, size_t msz) {
-    if (!present[OTA_VOICE] && !present[OTA_HOME]) return 0;
-    if (present[OTA_VOICE] && present[OTA_HOME] && ota_pair_ready(root)) return 0;
-    snprintf(msg,msz,"Siri 和家庭控车需要成套安装，未改动。请核对完整 U 盘安装或选择兼容包");
-    return -26;
-}
-
-/* 判断该白名单槽位是否允许在本机覆盖更新：
- *   1) 仅覆盖车机已安装的普通文件（不越权新增未装组件）；
- *   2) 保护单装弹窗屏蔽（未装 VWClusterNav_v6.jar）的车主：v25.0 起弹窗屏蔽已并入 Bundle 97，
- *      OTA 包内的 VWPopupFilter.jar 为过渡空壳；仅当车机已装 VWClusterNav_v6.jar 时才允许覆盖。 */
+/* Only files already installed as regular files may be replaced. The updater
+ * never creates a component that was not installed, and never touches any
+ * path outside this product's allowlist. */
 static int ota_slot_eligible(const char *app_root, const ota_verified_meta_t *meta, int idx) {
     if (!app_root || !meta || !meta->present[idx]) return 0;
     char dst[512];
@@ -705,13 +588,6 @@ static int ota_slot_eligible(const char *app_root, const ota_verified_meta_t *me
     if (dn <= 0 || (size_t)dn >= sizeof(dst)) return 0;
     struct stat dst_st;
     if (lstat(dst, &dst_st) != 0 || !S_ISREG(dst_st.st_mode)) return 0;
-    if (strcmp(OTA_ALLOWLIST[idx].name, "VWPopupFilter.jar") == 0) {
-        char nav_dst[512];
-        int nn = snprintf(nav_dst, sizeof(nav_dst), "%s/eso/hmi/lsd/jars/VWClusterNav_v6.jar", app_root);
-        if (nn <= 0 || (size_t)nn >= sizeof(nav_dst)) return 0;
-        struct stat nav_st;
-        if (stat(nav_dst, &nav_st) != 0 || !S_ISREG(nav_st.st_mode)) return 0;
-    }
     return 1;
 }
 
@@ -743,15 +619,23 @@ typedef struct {
 
 static int ota_pending(const char *root) {
     char p[512];
-    snprintf(p, sizeof(p), "%s/eso/bin/apps/.ota_pending", root);
+    snprintf(p, sizeof(p), "%s/%s/pending", root, OTA_STATE_DIR_REL);
     return access(p, F_OK) == 0 || errno != ENOENT;
+}
+
+static int ota_ensure_state_dir(const char *root) {
+    char p[512];
+    int n = snprintf(p, sizeof(p), "%s/%s", root, OTA_STATE_DIR_REL);
+    if (n <= 0 || (size_t)n >= sizeof(p)) return -1;
+    if (mkdir(p, 0700) != 0 && errno != EEXIST) return -1;
+    return 0;
 }
 
 static int ota_load_set(const char *dir, ota_set_t *set, int recovery);
 
 static int ota_save_set(const char *root, const char *dir, const int *selected) {
     char path[512], dest[512], manifest[2048], version[64] = "";
-    snprintf(path, sizeof(path), "%s/eso/bin/apps/wifi_dev/ota_version", root);
+    snprintf(path, sizeof(path), "%s/%s", root, OTA_VERSION_REL);
     FILE *fp = fopen(path, "r");
     if (fp) {
         int ok = fgets(version, sizeof(version), fp) != NULL && !ferror(fp);
@@ -851,7 +735,7 @@ static int ota_restore_set(const char *root, const char *dir, const ota_set_t *s
             strcmp(hash,set->digest[i])) return -1;
     }
     if (!set->set_version) return 0;
-    snprintf(dst,sizeof(dst),"%s/eso/bin/apps/wifi_dev/ota_version",root);
+    snprintf(dst,sizeof(dst),"%s/%s",root,OTA_VERSION_REL);
     if (!set->version[0]) return unlink(dst)==0 || errno==ENOENT ? 0 : -1;
     FILE *fp=fopen(dst,"r");
     if (fp) {
@@ -865,7 +749,7 @@ static int ota_restore_set(const char *root, const char *dir, const ota_set_t *s
 
 static int ota_journal(const char *root, const char *kind) {
     char p[512];
-    snprintf(p,sizeof(p),"%s/eso/bin/apps/.ota_pending",root);
+    snprintf(p,sizeof(p),"%s/%s/pending",root,OTA_STATE_DIR_REL);
     sync();
     int rc = kind ? ota_write_atomic(p,kind,strlen(kind),0600) : unlink(p);
     sync();
@@ -876,7 +760,7 @@ static int ota_journal(const char *root, const char *kind) {
  * changed here. A stranded previous directory can be selected on the next retry. */
 static int ota_reinstate_backup(const char *root) {
     char active[384], prev[400], discarded[400];
-    snprintf(active,sizeof(active),"%s/eso/bin/apps/.ota_backup",root);
+    snprintf(active,sizeof(active),"%s/%s/backup",root,OTA_STATE_DIR_REL);
     snprintf(prev,sizeof(prev),"%s.prev",active);
     snprintf(discarded,sizeof(discarded),"%s.new",active);
     if (access(prev,F_OK)!=0) return errno==ENOENT ? 0 : -1;
@@ -894,13 +778,13 @@ static int ota_reinstate_backup(const char *root) {
 /* Recovery is idempotent. If storage still fails, retain the journal and block new updates. */
 static int ota_recover(const char *root) {
     char p[512], kind[16];
-    snprintf(p,sizeof(p),"%s/eso/bin/apps/.ota_pending",root);
+    snprintf(p,sizeof(p),"%s/%s/pending",root,OTA_STATE_DIR_REL);
     FILE *fp=fopen(p,"r");
     if (!fp) return -1;
     int ok=fgets(kind,sizeof(kind),fp)!=NULL;
     fclose(fp);
     if (!ok || (strcmp(kind,"backup") && strcmp(kind,"undo"))) return -1;
-    snprintf(p,sizeof(p),"%s/eso/bin/apps/.ota_%s",root,kind);
+    snprintf(p,sizeof(p),"%s/%s/%s",root,OTA_STATE_DIR_REL,kind);
     ota_set_t old;
     if (ota_load_set(p,&old,1)<0 || ota_restore_set(root,p,&old) || ota_journal(root,NULL)) return -1;
     if (!strcmp(kind,"undo")) ota_cleanup_dir(p);
@@ -911,8 +795,8 @@ static int ota_recover(const char *root) {
 /* 验签并原子安装多槽公钥签名保护的离线 OTA .tar 升级包：
  *   Pass 1/1.5/1.6：纯内存验签与逐文件 SHA-256 校验（失败 0 字节写 eMMC）；
  *   目标预检：至少匹配 1 个车机已安装组件，否则拒绝返回 -24（绝不清空旧备份或误写 ota_version）；
- *   Pass 2：解包至 .ota_stage 并复核落盘 SHA-256；
- *   Phase 3：在临时 .ota_backup.new/ 完整备份本批目标并原子写 backup.manifest 后再切换覆盖 .ota_backup/
+ *   Pass 2：解包至产品自有 .update/stage 并复核落盘 SHA-256；
+ *   Phase 3：在临时 backup.new/ 完整备份本批目标并原子写 backup.manifest 后再切换覆盖 backup/
  *            （备份中途失败不毁原有合法回滚备份） -> 逐个原子替换，若任一组件替换失败自动回滚并原子落盘 ota_version。
  * Caller is responsible for mounting app_root rw before and ro after. */
 static int ota_apply_tar_with_keys(const char *app_root, const char *tar_path,
@@ -938,9 +822,6 @@ static int ota_apply_tar_with_keys(const char *app_root, const char *tar_path,
         unlink(tar_path);
         return -25;
     }
-    if (ota_pair_check(app_root,meta->present,msg,msz)) {
-        free(meta); unlink(tar_path); return -26;
-    }
     /* 目标存在性预检：若包内全部组件在车机均未安装（或仅含需受保护跳过的过渡空壳），立即拒绝返回 -24 */
     int match_count = 0;
     for (int i = 0; OTA_ALLOWLIST[i].name; i++) {
@@ -953,11 +834,17 @@ static int ota_apply_tar_with_keys(const char *app_root, const char *tar_path,
         return -24;
     }
 
-    char stage_dir[320], bak_dir[320];
-    snprintf(stage_dir, sizeof(stage_dir), "%s/eso/bin/apps/.ota_stage", app_root);
-    snprintf(bak_dir, sizeof(bak_dir), "%s/eso/bin/apps/.ota_backup", app_root);
+    char stage_dir[352], bak_dir[352];
+    snprintf(stage_dir, sizeof(stage_dir), "%s/%s/stage", app_root, OTA_STATE_DIR_REL);
+    snprintf(bak_dir, sizeof(bak_dir), "%s/%s/backup", app_root, OTA_STATE_DIR_REL);
 
-    /* Pass 2: 验签通过后解包到 .ota_stage 并复核落盘 SHA-256 */
+    if (ota_ensure_state_dir(app_root)) {
+        snprintf(msg, msz, "无法创建升级事务目录");
+        free(meta);
+        unlink(tar_path);
+        return -11;
+    }
+    /* Pass 2: 验签通过后解包到产品自有 stage 并复核落盘 SHA-256 */
     mkdir(stage_dir, 0755);
     int fd = open(tar_path, O_RDONLY);
     if (fd < 0) {
@@ -1092,7 +979,7 @@ static int ota_apply_tar_with_keys(const char *app_root, const char *tar_path,
             }
             if (!err && meta->ver_txt[0]) {
                 char vp[512];
-                snprintf(vp,sizeof(vp),"%s/eso/bin/apps/wifi_dev/ota_version",app_root);
+                snprintf(vp,sizeof(vp),"%s/%s",app_root,OTA_VERSION_REL);
                 meta->ver_txt[strcspn(meta->ver_txt,"\r\n")]=0;
                 if (!meta->ver_txt[0] || ota_write_atomic(vp,meta->ver_txt,strlen(meta->ver_txt),0644))
                     err=-20;
@@ -1108,12 +995,7 @@ static int ota_apply_tar_with_keys(const char *app_root, const char *tar_path,
         }
     }
 
-    int cleaned_flags = 0;
-    if (!err && installed > 0) {
-        cleaned_flags = ota_cleanup_retired_flags(app_root);
-    }
-
-    /* 清理 .ota_stage 暂存文件与升级包 */
+    /* 清理 stage 暂存文件与升级包 */
     for (int i = 0; OTA_ALLOWLIST[i].name; i++) {
         char sp[512];
         snprintf(sp, sizeof(sp), "%s/%s", stage_dir, OTA_ALLOWLIST[i].name);
@@ -1122,13 +1004,8 @@ static int ota_apply_tar_with_keys(const char *app_root, const char *tar_path,
     unlink(tar_path);
 
     if (!err) {
-        if (cleaned_flags > 0) {
-            snprintf(msg, msz, "升级成功（更新 %d 项%s%s，已清理 %d 项旧排查开关），原版已自动备份，请点「软重启车机」生效",
-                     installed, meta->ver_txt[0] ? " · 版本 " : "", meta->ver_txt, cleaned_flags);
-        } else {
-            snprintf(msg, msz, "升级成功（更新 %d 项%s%s），原版已自动备份，请点「软重启车机」生效",
-                     installed, meta->ver_txt[0] ? " · 版本 " : "", meta->ver_txt);
-        }
+        snprintf(msg, msz, "升级成功（更新 %d 项%s%s），原版已自动备份；由车端在安全时点重启相关组件",
+                 installed, meta->ver_txt[0] ? " · 版本 " : "", meta->ver_txt);
     }
     free(meta);
     return err;
@@ -1161,8 +1038,8 @@ static int ota_rollback_backup(const char *app_root, char *msg, size_t msz) {
         return 0;
     }
     char backup[384], undo[384];
-    snprintf(backup,sizeof(backup),"%s/eso/bin/apps/.ota_backup",app_root);
-    snprintf(undo,sizeof(undo),"%s/eso/bin/apps/.ota_undo",app_root);
+    snprintf(backup,sizeof(backup),"%s/%s/backup",app_root,OTA_STATE_DIR_REL);
+    snprintf(undo,sizeof(undo),"%s/%s/undo",app_root,OTA_STATE_DIR_REL);
     if (access(backup,F_OK)!=0 && errno==ENOENT) (void)ota_reinstate_backup(app_root);
     ota_set_t target;
     int n = ota_load_set(backup,&target,0);
@@ -1170,7 +1047,10 @@ static int ota_rollback_backup(const char *app_root, char *msg, size_t msz) {
         snprintf(msg,msz,"备份缺失、清单不完整或校验失败，未执行回滚");
         return -3;
     }
-    if (ota_pair_check(app_root,target.selected,msg,msz)) return -26;
+    if (ota_ensure_state_dir(app_root)) {
+        snprintf(msg,msz,"无法创建升级事务目录");
+        return -1;
+    }
     if (ota_save_set(app_root,undo,target.selected) || ota_journal(app_root,"undo")) {
         snprintf(msg,msz,"无法保存当前组件，已取消回滚");
         return -1;
@@ -1182,7 +1062,7 @@ static int ota_rollback_backup(const char *app_root, char *msg, size_t msz) {
         return -1;
     }
     ota_cleanup_dir(undo);
-    snprintf(msg,msz,"已回滚 %d 个核心组件%s%s，请点「软重启车机」生效",
+    snprintf(msg,msz,"已回滚 %d 个核心组件%s%s，由车端在安全时点重启相关组件",
              n,target.version[0] ? " · 恢复版本 " : "",target.version);
     return 0;
 }
@@ -1222,7 +1102,7 @@ static int diag_is_mac17(const char *s) {
     return 1;
 }
 
-/* 脱敏 cl_probe.log SessionSetup pretty-print JSON 行中的 "deviceID" 与 "name" : "..."，
+/* 脱敏诊断记录中 pretty-print JSON 行里的 "deviceID" 与 "name" : "..."，
  * 避免误伤 theme_status.json 等紧凑单行 JSON 里的 "theme_name":"..." / "name":"..." 皮肤名。 */
 static int diag_sanitize_json_kv_line(const char *line, const char *p, char *dst, size_t cap) {
     const char *key_out = NULL;
@@ -1263,7 +1143,7 @@ static int diag_sanitize_json_kv_line(const char *line, const char *p, char *dst
 /* Redact sensitive lines (Wi-Fi PSK/SSID, PIN, SSH keys, nav destination/road names,
  * AirPlay device name/deviceID, MAC addresses, VIN/phone)
  * into dst. Owners must still inspect exports before sharing. */
-static void diag_sanitize_line(const char *line, char *dst, size_t cap) {
+OTA_MAYBE_UNUSED static void diag_sanitize_line(const char *line, char *dst, size_t cap) {
     if (!cap) return;
     static const char *redact_prefixes[] = {
         "destination:s:", "current_road:s:", "slot_0_road:s:", "slot_0_description:s:",

@@ -20,6 +20,7 @@ SCAN = (
     "edge/cloudsense/src",
     "edge/cloudsense/build.sh",
     "edge/installer",
+    "edge/updater",
     "edge/packages/VW_CT/Update",
     "edge/packages/VW_CTS/Update",
     "deploy",
@@ -36,7 +37,6 @@ LEGACY_ONLY = (
     "apps/api/backend/relay.py",
     "apps/api/backend/import_snapshot.py",
     "tools/shortcuts/",
-    "edge/updater/ (awaiting independent allowlist rewrite)",
 )
 
 
