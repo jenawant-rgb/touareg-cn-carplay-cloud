@@ -5,9 +5,10 @@
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/pwa-status.png" width="31%" alt="车况总览：续航、油量、门窗、胎压与最后停车位置" />
-  <img src="docs/screenshots/pwa-trips.png" width="31%" alt="行程记录：日期筛选、里程、时长与平均速度" />
-  <img src="docs/screenshots/pwa-fuel.png" width="31%" alt="用车分析：周里程、油耗趋势与逐日里程" />
+  <img src="docs/screenshots/pwa-status.png" width="23%" alt="车况总览：续航、油量、门窗、胎压与最后停车位置" />
+  <img src="docs/screenshots/pwa-trips.png" width="23%" alt="行程记录：日期筛选、里程、时长与平均速度" />
+  <img src="docs/screenshots/pwa-fuel.png" width="23%" alt="用车分析：周里程、油耗趋势与逐日里程" />
+  <img src="docs/screenshots/pwa-maintenance.png" width="23%" alt="保养提醒：到期项目、建议保养和保养记录" />
 </p>
 <p align="center"><sub>界面截图使用合成演示数据</sub></p>
 
