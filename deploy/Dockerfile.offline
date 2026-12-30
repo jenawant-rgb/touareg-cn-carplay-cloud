@@ -3,6 +3,7 @@ WORKDIR /app
 COPY apps/api/requirements.txt .
 RUN --mount=type=bind,source=deploy/wheels,target=/wheels pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt && pip check
 COPY apps/api/backend/ apps/api/backend/
+COPY apps/worker/worker.py apps/worker/worker.py
 COPY deploy/dist/ apps/web/dist/
 WORKDIR /app/apps/api
 USER 10001:10001

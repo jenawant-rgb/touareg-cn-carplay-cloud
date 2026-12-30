@@ -24,6 +24,21 @@ services:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?configure PUBLIC_ORIGIN}
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      INVITE_REQUIRED: ${INVITE_REQUIRED:-0}
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["python", "/app/apps/worker/worker.py"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://garage:${DB_PASS:?configure DB_PASS}@db/garage
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?configure PUBLIC_ORIGIN}
   db:
     image: postgres:16-alpine
     restart: unless-stopped

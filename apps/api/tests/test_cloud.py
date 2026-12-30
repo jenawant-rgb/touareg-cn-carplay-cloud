@@ -1357,15 +1357,16 @@ def test_tire_trend_and_slow_leak_hint_from_daily_aggregates(tmp_path):
     now = int(time.time())
     today = date(*time.gmtime(now + 8 * 3600)[:3])
     with TestClient(app, base_url="https://testserver") as c:
-        assert c.post("/api/session", json={"key": OWNER}).is_success
+        vehicle_id = c.post("/api/session", json={"key": OWNER}).json()["vehicleId"]
         with sqlite3.connect(db) as conn:
             for back, fl in ((2, 2.4), (1, 2.3), (0, 2.2)):
                 day = date.fromordinal(today.toordinal() - back).isoformat()
                 conn.execute(
-                    "insert into daily_stats (day,tire_sum,tire_count,tire_min,outside_sum,"
+                    "insert into daily_stats (vehicle_id,day,tire_sum,tire_count,tire_min,outside_sum,"
                     "outside_count,battery_sum,battery_count,battery_min,battery_max,samples,updated_at) "
-                    "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
+                        vehicle_id,
                         day,
                         json.dumps({"fl": fl, "fr": 2.4, "rl": 2.4, "rr": 2.4}),
                         json.dumps({"fl": 1, "fr": 1, "rl": 1, "rr": 1}),
@@ -1415,7 +1416,7 @@ def test_week_fuel_average_excludes_mileage_before_fuel_tracking(tmp_path):
     app = create_app(False, f"sqlite:///{db}", OWNER, DEVICE)
     now = int(time.time())
     with TestClient(app, base_url="https://testserver") as c:
-        assert c.post("/api/session", json={"key": OWNER}).is_success
+        vehicle_id = c.post("/api/session", json={"key": OWNER}).json()["vehicleId"]
         enable_trip_recording(c)
         # A new-day trip is the first day with a fuel reading: 0.9 L over 4 km.
         posts = [
@@ -1433,8 +1434,9 @@ def test_week_fuel_average_excludes_mileage_before_fuel_tracking(tmp_path):
         for day in (yday,):
             with sqlite3.connect(db) as conn:
                 conn.execute(
-                    "insert into trip_records(start,end,km,payload,recorded) values(?,?,?,?,?)",
-                    (yday_noon, yday_noon + 600, 100.0, _json.dumps({}), now),
+                    "insert into trip_records(vehicle_id,start,end,km,payload,recorded) "
+                    "values(?,?,?,?,?,?)",
+                    (vehicle_id, yday_noon, yday_noon + 600, 100.0, _json.dumps({}), now),
                 )
         week = c.get("/api/dashboard").json()["analytics"]["week"]
         assert week["km"] == 104.0
@@ -1702,6 +1704,40 @@ def test_push_subscription_validation_and_test_notification(push_client, monkeyp
     ).is_success
 
 
+def test_push_alert_is_completed_in_durable_outbox(tmp_path, monkeypatch):
+    import sqlite3
+
+    db = tmp_path / "push-outbox.db"
+    app = create_app(
+        False,
+        f"sqlite:///{db}",
+        OWNER,
+        DEVICE,
+        vapid_private_key=TEST_VAPID,
+        vapid_subject="mailto:owner@example.com",
+    )
+    with TestClient(app, base_url="https://testserver") as c:
+        assert c.post("/api/session", json={"key": OWNER}).is_success
+        assert c.post("/api/push/subscribe", json=PUSH_SUBSCRIPTION).is_success
+        calls = []
+        monkeypatch.setattr(
+            "backend.main.send_web_push", recording_push_sender(calls)
+        )
+        assert c.post(
+            "/api/snapshots",
+            json=sample(int(time.time()) - 120, windowsOpen=True),
+            headers=AUTH,
+        ).is_success
+        assert len(calls) == 1
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute(
+            "SELECT kind, completed_at, attempts, last_error FROM outbox_events"
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == "push.dispatch"
+    assert rows[0][1] is not None and rows[0][2] == 0 and rows[0][3] == ""
+
+
 def test_push_alert_events_deduplicate_and_do_not_replay_history(
     push_client, monkeypatch
 ):
@@ -1923,12 +1959,13 @@ def test_paginated_records_support_date_filters_and_page_jumps(tmp_path):
 
     with TestClient(app, base_url="https://testserver") as c:
         assert c.get("/api/history").status_code == 401
-        assert c.post("/api/session", json={"key": OWNER}).is_success
+        vehicle_id = c.post("/api/session", json={"key": OWNER}).json()["vehicleId"]
         with sqlite3.connect(db) as conn:
             conn.executemany(
-                "insert into snapshots(captured,received,data) values(?,?,?)",
+                "insert into snapshots(vehicle_id,captured,received,data) values(?,?,?,?)",
                 [
                     (
+                        vehicle_id,
                         at,
                         at,
                         _json.dumps(
@@ -1944,10 +1981,11 @@ def test_paginated_records_support_date_filters_and_page_jumps(tmp_path):
                 ],
             )
             conn.executemany(
-                "insert into trip_records(start,end,km,payload,recorded,deleted_at) "
-                "values(?,?,?,?,?,?)",
+                "insert into trip_records(vehicle_id,start,end,km,payload,recorded,deleted_at) "
+                "values(?,?,?,?,?,?,?)",
                 [
                     (
+                        vehicle_id,
                         start,
                         end,
                         km,
@@ -1959,9 +1997,9 @@ def test_paginated_records_support_date_filters_and_page_jumps(tmp_path):
                 ],
             )
             conn.executemany(
-                "insert into fuel_events(at,before_pct,after_pct,liters_est,odo_km) "
-                "values(?,?,?,?,?)",
-                fuel_rows,
+                "insert into fuel_events(vehicle_id,at,before_pct,after_pct,liters_est,odo_km) "
+                "values(?,?,?,?,?,?)",
+                [(vehicle_id, *row) for row in fuel_rows],
             )
 
         history = c.get(

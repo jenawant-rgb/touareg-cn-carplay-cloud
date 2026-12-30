@@ -10,6 +10,7 @@ WORKDIR /app
 COPY apps/api/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY apps/api/backend/ apps/api/backend/
+COPY apps/worker/worker.py apps/worker/worker.py
 COPY --from=web /app/apps/web/dist/ apps/web/dist/
 WORKDIR /app/apps/api
 USER 10001:10001

@@ -59,7 +59,7 @@
 | `docs/12-众行家原厂链路与OBD替代评估.md` | 未跟踪版本 |
 | `docs/13-自建OCU落地方案.md` | 未跟踪版本 |
 
-## M2：独立化（进行中）
+## M2：独立化核心（已完成；实车共存待验收）
 
 目录决策见 [ADR 0001](docs/adr/0001-product-layout-and-identity.md)。已完成：
 
@@ -74,13 +74,31 @@
 - Docker 在本机可用后，`cloudtouareg-agent` 已从新源码重编并通过 ABI 检查；不再只能使用迁入的旧二进制。
 - 升级核心改为只允许 `cloudtouareg-agent` 与 `CloudTouaregSense.jar`；删除旧 HUD/Siri 成对检查、弹窗特例、退役开关清理、`ota_plan.h` 旧本地控制台规划器和免签调试开关；事务状态/版本改为 `cloudtouareg/.update` 与 `cloudtouareg/ota_version`，旧官方密钥已移除并换成两个未启用的自有密钥槽。新增 `test_updater.c` 覆盖旧模块拒绝、签名/错钥匙/篡改拒绝、安装/回滚和状态隔离。
 - 手工 relay、iPhone 快照导入器和快捷指令生成器移到 [`docs/migration/legacy-tools/`](docs/migration/legacy-tools/)，不再进入后端包、构建输入或测试；相关测试删除，仍覆盖服务端语义的测试改为直接调用现有 API。
+- M3/M4 已把账号/车辆/成员/设备、租户隔离、Outbox/Worker、隐私删除、备份恢复等
+  落到同一套代码；见下一节和 [`docs/architecture/saas.md`](docs/architecture/saas.md)。
 
 仍待完成：
 
 1. 升级核心尚未接入云端指令传输、驻车/车速条件确认和车端执行流程；量产签名公钥未注入（当前两个槽位都未启用，因此默认拒绝所有升级包；测试使用专用测试钥匙）。
 2. 独立 U 盘打包器可生成目录，但还没有在实车上完成“只装新产品 / HUD / Siri / HUD+Siri”的组合安装、卸载、后装/先装验收，也没有结论性的 DSI 双订阅资源测量。
-3. SaaS 身份、多租户、每设备凭证、后台队列/Worker、备份恢复等 M3/M4 工作尚未开始。
+3. 公共 SaaS 尚未实际部署；`INVITE_REQUIRED=1`、VAPID、备份保留轮换、真实 PostgreSQL
+   恢复演练和运营监控告警仍需按部署文档执行。SaaS 代码没有计费功能。
 4. 代理的 TLS 服务器证书校验仍沿用迁移基线的 `VERIFY_NONE`；生产发布前必须修复。
+
+## M3/M4：SaaS 最小纵切与上线硬化
+
+- 新增 `accounts`、`viewer_sessions`、`vehicles`、`vehicle_members`、`devices`、
+  `enrollment_codes`、`invites`、`audit_events`；所有车辆数据表增加 `vehicle_id`
+  复合键，旧单租户库首次启动自动迁移到默认自建车辆。
+- `apps/api/backend/tenancy.py` 失败关闭的 SQLAlchemy 执行钩子；账号/设备令牌分别
+  解析车辆，只读成员限制变更，设备撤销立即生效。
+- PWA 邮箱/访问密钥登录、注册、车辆切换、领取码、设备查看/撤销、数据导出和注销。
+- `apps/api/backend/outbox.py` + `apps/worker/worker.py`：数据库租约、租约接管、
+  推送至少一次、失败退避/死信、Worker 心跳、历史提醒不重放；Compose 含 worker。
+- 数据库限流、`/api/v1/metrics`、车辆 IANA 时区、账号/车辆硬删除、JSON 导出、
+  SQLite/PostgreSQL 备份恢复工具与 SQLite 恢复演练。
+- 新增测试：旧库迁移、跨租户读/改/删、只读成员、设备撤销、邀请码、Outbox 租约、
+  限流、隐私删除、Worker 进程、备份恢复。
 
 ## 验证记录
 
@@ -124,6 +142,17 @@
 
 验证流程已固化为 [`tools/verify.sh`](tools/verify.sh)，细节见
 [`docs/architecture/verification.md`](docs/architecture/verification.md)。
+
+### M3/M4（当前）
+
+| 检查 | 结果 |
+| --- | --- |
+| `cd apps/api && .venv/bin/python -m pytest -q tests` | **77 passed, 2 skipped** |
+| `cd apps/web && npm test && npm run build` | **11 passed**，构建成功 |
+| `python3 tools/check_independence.py` | 通过（309 个运行文件，无遗留例外） |
+| `python3 tools/backup_restore.py ...` 恢复演练 | 通过（账号/成员/会话/设备/车辆数据恢复） |
+| Worker `--once` + 心跳 | 通过 |
+| 隔离 Docker Compose（PostgreSQL 16 + web + worker） | 通过；含 DB 中断/恢复、强制重建和 pg_dump/pg_restore |
 
 ## 许可
 

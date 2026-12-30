@@ -1331,6 +1331,7 @@ function authenticationCredentialJSON(cred) {
 function Login({ reload }) {
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(null);
+  const [mode, setMode] = useState("email");
   const [faceIdEnabled, setFaceIdEnabled] = useState(false);
   useEffect(() => {
     let alive = true;
@@ -1341,8 +1342,13 @@ function Login({ reload }) {
   }, []);
   const showFaceId =
     faceIdEnabled &&
+    mode !== "register" &&
     "PublicKeyCredential" in window &&
     !!navigator.credentials;
+  function choose(next) {
+    setMode(next);
+    setErr(null);
+  }
   async function faceIdLogin() {
     if (busy || !showFaceId) return;
     setBusy("faceId");
@@ -1366,28 +1372,58 @@ function Login({ reload }) {
       setBusy(null);
     }
   }
-  async function passwordLogin(e) {
+  async function submit(e) {
     e.preventDefault();
     if (busy) return;
-    setBusy("password");
+    setBusy(mode);
     setErr(null);
+    const form = new FormData(e.currentTarget);
     try {
-      await api("session", "POST", { key: e.target.elements.secret.value });
+      if (mode === "register") {
+        const invite = String(form.get("invite") || "").trim();
+        await api("v1/accounts", "POST", {
+          email: form.get("email"),
+          password: form.get("password"),
+          ...(invite ? { invite_code: invite } : {}),
+        });
+      } else if (mode === "email") {
+        await api("session", "POST", {
+          email: form.get("email"),
+          password: form.get("password"),
+        });
+      } else {
+        await api("session", "POST", { key: form.get("secret") });
+      }
       await reload();
-    } catch {
+    } catch (e) {
       setErr({
         source: "password",
-        message: "无法登录，请检查访问密钥和连接。",
+        message:
+          mode === "register"
+            ? e.message === "403"
+              ? "邀请码无效、已过期或当前部署需要邀请码。"
+              : e.message === "409"
+                ? "这个邮箱已经注册，请直接登录。"
+                : "无法创建账号，请检查邮箱、密码和连接。"
+            : mode === "email"
+              ? "无法登录，请检查邮箱、密码和连接。"
+              : "无法登录，请检查访问密钥和连接。",
       });
     } finally {
       setBusy(null);
     }
   }
+  const lead =
+    mode === "register"
+      ? "创建车主账号。若当前是邀请制测试，请填写邀请码。"
+      : mode === "key"
+        ? "自建部署可使用部署时设置的车主访问密钥。"
+        : "使用邮箱和密码登录，查看你有权访问的车辆。";
   return (
     <main className="login-page">
       <form
         className="card login"
-        onSubmit={passwordLogin}
+        onSubmit={submit}
         aria-busy={busy ? "true" : undefined}
       >
         <img
@@ -1397,42 +1433,94 @@ function Login({ reload }) {
           height="48"
           alt="大众 VW 标志"
         />
-        <h1>登录云·途锐</h1>
-        <p className="login-lead">
-          {showFaceId
-            ? "使用车主访问密钥，或通过 Face ID 快速登录。"
-            : "请输入车主访问密钥，登录后查看车辆状态。"}
-        </p>
-        <label className="login-field" htmlFor="owner-secret">
-          <span>车主访问密钥</span>
-          <input
-            id="owner-secret"
-            name="secret"
-            type="password"
-            required
-            autoComplete="current-password"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            enterKeyHint="go"
-            placeholder="请输入访问密钥"
-            aria-invalid={err?.source === "password" ? "true" : undefined}
-            aria-describedby={err ? "login-error" : undefined}
-            onChange={() => err && setErr(null)}
-          />
-        </label>
+        <h1>{mode === "register" ? "创建云·途锐账号" : "登录云·途锐"}</h1>
+        <p className="login-lead">{lead}</p>
+        {mode === "key" ? (
+          <label className="login-field" htmlFor="owner-secret">
+            <span>车主访问密钥</span>
+            <input
+              id="owner-secret"
+              name="secret"
+              type="password"
+              required
+              autoComplete="current-password"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              enterKeyHint="go"
+              placeholder="请输入访问密钥"
+              aria-invalid={err?.source === "password" ? "true" : undefined}
+              aria-describedby={err ? "login-error" : undefined}
+              onChange={() => err && setErr(null)}
+            />
+          </label>
+        ) : (
+          <>
+            <label className="login-field" htmlFor="account-email">
+              <span>邮箱</span>
+              <input
+                id="account-email"
+                name="email"
+                type="email"
+                required
+                autoComplete="email"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                enterKeyHint="next"
+                placeholder="name@example.com"
+                aria-invalid={err?.source === "password" ? "true" : undefined}
+                aria-describedby={err ? "login-error" : undefined}
+                onChange={() => err && setErr(null)}
+              />
+            </label>
+            <label className="login-field" htmlFor="account-password">
+              <span>密码</span>
+              <input
+                id="account-password"
+                name="password"
+                type="password"
+                required
+                minLength={mode === "register" ? 8 : undefined}
+                autoComplete={mode === "register" ? "new-password" : "current-password"}
+                enterKeyHint="go"
+                placeholder={mode === "register" ? "至少 8 位" : "请输入密码"}
+                aria-invalid={err?.source === "password" ? "true" : undefined}
+                aria-describedby={err ? "login-error" : undefined}
+                onChange={() => err && setErr(null)}
+              />
+            </label>
+            {mode === "register" && (
+              <label className="login-field" htmlFor="account-invite">
+                <span>邀请码（邀请制测试需要）</span>
+                <input
+                  id="account-invite"
+                  name="invite"
+                  type="text"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder="没有邀请码可留空"
+                />
+              </label>
+            )}
+          </>
+        )}
         {err && (
           <p className="login-error" id="login-error" role="alert">
             <CircleAlert size={18} aria-hidden="true" />
             <span>{err.message}</span>
           </p>
         )}
-        <button
-          className="primary login-submit"
-          type="submit"
-          disabled={!!busy}
-        >
-          {busy === "password" ? "登录中…" : "密码登录"}
+        <button className="primary login-submit" type="submit" disabled={!!busy}>
+          {busy === mode
+            ? mode === "register"
+              ? "创建中…"
+              : "登录中…"
+            : mode === "register"
+              ? "创建账号"
+              : "登录"}
         </button>
         {showFaceId && (
           <>
@@ -1452,11 +1540,30 @@ function Login({ reload }) {
               )}
               {busy === "faceId" ? "验证中…" : "Face ID 登录"}
             </button>
-            <p className="login-faceid-hint">
-              无需输入访问密钥
-            </p>
+            <p className="login-faceid-hint">使用已在此设备注册的通行密钥</p>
           </>
         )}
+        <div className="login-switch">
+          {mode !== "email" && (
+            <button type="button" onClick={() => choose("email")}>
+              使用邮箱密码
+            </button>
+          )}
+          {mode !== "key" && (
+            <button type="button" onClick={() => choose("key")}>
+              自建部署访问密钥
+            </button>
+          )}
+          {mode !== "register" ? (
+            <button type="button" onClick={() => choose("register")}>
+              创建账号
+            </button>
+          ) : (
+            <button type="button" onClick={() => choose("email")}>
+              已有账号，去登录
+            </button>
+          )}
+        </div>
       </form>
     </main>
   );
@@ -2204,6 +2311,211 @@ function PushNotificationSettings() {
   );
 }
 
+function VehicleAccessSettings({ me, onChanged }) {
+  const current =
+    me?.vehicles?.find((vehicle) => vehicle.current) || me?.vehicles?.[0];
+  const [devices, setDevices] = useState([]);
+  const [claim, setClaim] = useState(null);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState("");
+  const vehicleId = current?.id;
+  const owner = current?.role === "owner";
+
+  async function loadDevices() {
+    if (!vehicleId) return;
+    try {
+      const data = await api(`v1/vehicles/${vehicleId}/devices`);
+      setDevices(data.devices || []);
+    } catch {
+      setDevices([]);
+    }
+  }
+
+  useEffect(() => {
+    setClaim(null);
+    setMessage("");
+    loadDevices();
+  }, [vehicleId]);
+
+  async function createClaim() {
+    if (busy) return;
+    setBusy("claim");
+    setMessage("");
+    try {
+      const next = await api(
+        `v1/vehicles/${vehicleId}/enrollment-codes`,
+        "POST",
+      );
+      setClaim(next);
+    } catch {
+      setMessage("生成领取码失败，请稍后重试。");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function revoke(device) {
+    if (!window.confirm(`确认撤销设备“${device.name}”？撤销后该设备无法继续上报。`)) {
+      return;
+    }
+    setBusy(device.id);
+    setMessage("");
+    try {
+      await api(
+        `v1/vehicles/${vehicleId}/devices/${device.id}/revoke`,
+        "POST",
+      );
+      await loadDevices();
+      setMessage("设备已撤销，已收到的车辆数据不受影响。");
+    } catch {
+      setMessage("撤销失败，请稍后重试。");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function createVehicle(event) {
+    event.preventDefault();
+    if (busy) return;
+    const form = event.currentTarget;
+    const name = String(new FormData(form).get("name") || "").trim();
+    if (!name) return;
+    setBusy("vehicle");
+    setMessage("");
+    try {
+      await api("v1/vehicles", "POST", { name });
+      form.reset();
+      await onChanged();
+    } catch {
+      setMessage("创建车辆失败，请稍后重试。");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function deleteAccount() {
+    const password = window.prompt(
+      "注销会删除你拥有的车辆、车况历史、设备与登录会话，且不可恢复。请输入登录密码确认：",
+    );
+    if (!password) return;
+    if (
+      !window.confirm(
+        "再次确认注销账号？数据删除后无法恢复；如需留档，请先导出数据。",
+      )
+    ) {
+      return;
+    }
+    setBusy("delete-account");
+    setMessage("");
+    try {
+      await api("v1/account", "DELETE", { password });
+      window.location.reload();
+    } catch (error) {
+      setMessage(error.message === "400" ? "密码不正确，账号未注销。" : "注销失败，请稍后重试。");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  if (!current) return null;
+  return (
+    <div className="password-form vehicle-access">
+      <h3>
+        <CarFront size={18} aria-hidden="true" />
+        车辆与设备
+      </h3>
+      <small>
+        当前车辆：{current.name}
+        {owner ? " · 车主" : " · 只读成员"}
+      </small>
+      {me?.account?.email && <small>账号：{me.account.email}</small>}
+      {owner ? (
+        <>
+          <button
+            type="button"
+            className="primary"
+            disabled={!!busy}
+            onClick={createClaim}
+          >
+            {busy === "claim" ? "生成中…" : "生成车机领取码"}
+          </button>
+          {claim && (
+            <div className="vehicle-claim" role="status">
+              <code>{claim.code}</code>
+              <small>
+                10 分钟内有效，只能使用一次。请在可信环境交给安装工具，
+                它只用于换取这台车机自己的写入凭证，不是车主密码。
+              </small>
+            </div>
+          )}
+          <div className="vehicle-devices">
+            {devices.length === 0 ? (
+              <small>还没有领取过的车机设备。生成领取码并完成安装后，设备会出现在这里。</small>
+            ) : (
+              devices.map((device) => (
+                <div className="vehicle-device" key={device.id}>
+                  <span>
+                    <b>{device.name}</b>
+                    <small>
+                      {device.revokedAt
+                        ? "已撤销"
+                        : device.lastSeenAt
+                          ? "最后上报 " + date(device.lastSeenAt)
+                          : "已领取，等待首次上报"}
+                    </small>
+                  </span>
+                  {!device.revokedAt && (
+                    <button
+                      type="button"
+                      className="link"
+                      disabled={!!busy}
+                      onClick={() => revoke(device)}
+                    >
+                      {busy === device.id ? "撤销中…" : "撤销"}
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </>
+      ) : (
+        <small>只读成员可以查看这辆车，不能修改设置、生成领取码或撤销设备。</small>
+      )}
+      <form className="vehicle-create" onSubmit={createVehicle}>
+        <label className="login-field" htmlFor="new-vehicle-name">
+          <span>添加另一辆车</span>
+          <input
+            id="new-vehicle-name"
+            name="name"
+            type="text"
+            maxLength={120}
+            placeholder="例如：家庭第二辆车"
+            autoComplete="off"
+          />
+        </label>
+        <button type="submit" disabled={!!busy}>
+          {busy === "vehicle" ? "创建中…" : "创建车辆"}
+        </button>
+      </form>
+      <div className="vehicle-privacy">
+        <a href="/api/v1/export" download>
+          导出我的数据（JSON）
+        </a>
+        <button
+          type="button"
+          className="danger-link"
+          disabled={!!busy}
+          onClick={deleteAccount}
+        >
+          {busy === "delete-account" ? "注销中…" : "注销账号并删除数据"}
+        </button>
+      </div>
+      {message && <small role="status">{message}</small>}
+    </div>
+  );
+}
+
 const reasons = {
   connection: "采集端无法连接车况接口",
   access: "车况接口拒绝访问，请核对本地授权",
@@ -2216,6 +2528,7 @@ function App() {
     [detail, show] = useState(),
     [busy, spin] = useState(false),
     [fail, error] = useState(false);
+  const [me, setMe] = useState(null);
   const [clock, tick] = useState(0),
     last = useRef(0),
     dialog = useRef(null);
@@ -2239,6 +2552,29 @@ function App() {
       }
     } finally {
       if (id === last.current) spin(false);
+    }
+  }
+  async function refreshIdentity() {
+    const [identity, dashboard] = await Promise.all([
+      api("v1/me"),
+      api("dashboard"),
+    ]);
+    setMe(identity);
+    set(dashboard);
+    tick(0);
+    error(false);
+  }
+  async function selectVehicle(vehicleId) {
+    if (!vehicleId || vehicleId === me?.currentVehicleId || busy) return;
+    spin(true);
+    try {
+      await api(`v1/vehicles/${vehicleId}/select`, "POST");
+      await refreshIdentity();
+      show(null);
+    } catch {
+      error(true);
+    } finally {
+      spin(false);
     }
   }
   async function deleteTrip(start) {
@@ -2269,8 +2605,24 @@ function App() {
   }
   const signedIn = state !== null;
   useEffect(() => {
+    if (!signedIn) {
+      setMe(null);
+      return undefined;
+    }
+    let alive = true;
+    api("v1/me")
+      .then((identity) => alive && setMe(identity))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [signedIn]);
+  useEffect(() => {
     reload();
     const every = setInterval(() => tick((v) => v + 1), 1000);
+    const poll = setInterval(() => {
+      if (!document.hidden) reload();
+    }, 60000);
     let stopped = false;
     let socket;
     let retry;
@@ -2324,10 +2676,11 @@ function App() {
       stopped = true;
       clearTimeout(retry);
       clearInterval(every);
+      clearInterval(poll);
       document.removeEventListener("visibilitychange", focus);
       if (socket && socket.readyState < 2) socket.close();
     };
-  }, [signedIn]);
+  }, [signedIn, me?.currentVehicleId]);
   useModalScrollLock(Boolean(detail));
   useEffect(() => {
     if (detail) dialog.current?.showModal();
@@ -2385,6 +2738,22 @@ function App() {
             <button className="demo" onClick={() => nav("settings")}>
               模拟数据
             </button>
+          )}
+          {me?.vehicles?.length > 0 && (
+            <select
+              className="vehicle-select"
+              aria-label="切换车辆"
+              value={me.currentVehicleId || ""}
+              disabled={busy}
+              onChange={(event) => selectVehicle(event.target.value)}
+            >
+              {me.vehicles.map((vehicle) => (
+                <option key={vehicle.id} value={vehicle.id}>
+                  {vehicle.name}
+                  {vehicle.role === "owner" ? "" : "（只读）"}
+                </option>
+              ))}
+            </select>
           )}
           <div className="header-actions">
             <button
@@ -2475,6 +2844,9 @@ function App() {
               </section>
               {!state.demo && (
                 <>
+                  <section className="settings-card">
+                    <VehicleAccessSettings me={me} onChanged={refreshIdentity} />
+                  </section>
                   <section className="settings-card">
                     <TankCapacityForm value={state.fuel?.tankCapacityL} reload={reload} />
                   </section>

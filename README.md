@@ -2,8 +2,8 @@
 
 本仓库是“云·途锐”独立产品的迁移与实现仓库。产品目标：车机自带只读采集，自主上报，车主通过云端 PWA 查看车辆状态、行程与提醒；原项目的 HUD、仪表、Siri 等能力不是本产品的前置条件。
 
-> **当前状态：迁移基线 M1 已完成，M2 独立化进行中，尚不是可发布的独立安装包。**
-> 目录、采集器、上传代理、配置工具、独立 U 盘打包器、安装脚本和升级核心已切换到新产品身份。升级核心尚未接入云端指令/驻车流程，量产签名公钥尚未注入；实车共存验收、TLS 证书校验和 SaaS 租户改造仍待完成。不要用当前工作树直接打包给车主安装。
+> **当前状态：M1 迁移、M2 独立化核心、M3 SaaS 最小纵切和 M4 上线硬化已实现并通过自动化验证；尚不是可直接交付车主的完整发布包。**
+> 升级核心尚未接入云端指令/驻车流程，量产签名公钥尚未注入；实车共存验收和代理 TLS 证书校验仍待完成。SaaS 的公共部署、备份保留策略和真实 PostgreSQL 恢复演练仍需按运维文档执行。不要用当前工作树直接打包给车主安装。
 
 ## 目录
 
@@ -11,7 +11,7 @@
 apps/
   api/                  # FastAPI 后端（backend/）与测试（tests/）
   web/                  # React/Vite PWA
-  worker/               # 后续独立后台任务
+  worker/               # Outbox 推送 Worker（独立进程，数据库租约）
 contracts/              # 后续遥测/API 合同
 edge/
   cloudsense/           # CloudTouaregSense：J9/DSI 只读采集器
@@ -42,16 +42,32 @@ tools/                  # 门禁、测试和迁移工具
 - 未提交的迁移文档、历史设计和完整来源提交保存在 `docs/migration/`、`docs/legacy/` 与冻结分支 `legacy/upstream-full`。
 - 原仓库未改动；所有构建、测试、提交都在本仓库进行。
 
+## M3/M4 已落地的 SaaS 能力
+
+- 账号、车辆、成员（owner/只读）、设备、一次性领取码、账号级 Passkey 和数据库
+  viewer 会话；自建版首次启动创建默认车主/车辆/引导设备，公共版可要求邀请码。
+- 所有车辆数据表带 `vehicle_id`，查询/写入由失败关闭的租户执行钩子强制加车辆
+  条件；设备令牌只可写所属车辆，不能读数据或换取登录态。
+- PWA 支持邮箱密码登录、自建访问密钥登录、创建账号、切换车辆、生成领取码、
+  查看/撤销设备、导出账号数据和注销账号。
+- Outbox + 独立 Worker 以数据库租约派发 Push，重启/多实例不依赖进程内队列；
+  推送至少一次并按事件去重，历史提醒回填不会重放。Compose 已加入 `worker` 服务。
+- 数据库限流、运营指标/Worker 心跳、车辆时区、账号/车辆删除、数据导出，以及
+  SQLite/PostgreSQL 备份恢复工具和 SQLite 恢复演练。
+- 自动化测试覆盖跨租户读/改/删、只读成员、设备撤销、邀请码、旧库迁移、outbox
+  租约、限流、隐私删除和备份恢复。细节见 [`docs/architecture/saas.md`](docs/architecture/saas.md)。
+
 ## 验证
 
 当前目录布局下的结果：
 
-- 后端：`66 passed, 2 skipped`（`apps/api` 使用忽略目录中的依赖环境运行；原依赖旧车机接口的 relay/快捷指令导入测试已随工具归档移除，服务端数据清洗仍由直接 API 测试覆盖）。
+- 后端：`77 passed, 2 skipped`（`apps/api` 使用忽略目录中的依赖环境运行；包含 M3 租户隔离、M4 租约/限流/隐私和备份恢复测试）。
 - 前端：`11 passed`，`vite build` 成功。
 - 安装/配置/打包/工具测试：`32 passed, 4 subtests passed`。
-- 运行时独立性扫描：`python3 tools/check_independence.py` 通过（306 个运行文件）；产品运行/构建/测试树中不再保留旧 relay 或快捷指令导入依赖。
+- 运行时独立性扫描：`python3 tools/check_independence.py` 通过（309 个运行文件）；产品运行/构建/测试树中不再保留旧 relay 或快捷指令导入依赖。
 - 车机脚本：QNX Shell 门禁通过；`cloudtouareg-agent` 通过 ARMv7 ABI 检查并可在新布局中重新编译；`CloudTouaregSense` 通过 J9 门禁。
 - 升级核心主机单测 `tools/tests/test_updater.c`：通过（签名/错钥匙/篡改/旧模块拒绝、安装回滚与事务目录隔离）。
+- `GARAGE_TEST_COMPOSE=1` 的隔离 Docker Compose 验收：通过（PostgreSQL 16 + web + worker，含数据库中断/恢复、完整重建和 `pg_dump`/`pg_restore`）。
 - 另在全新临时目录克隆本仓库、重新创建 `.venv` 并从包源安装 Python/npm 依赖后，以上测试、QNX 重编、J9 与 ABI 门禁全部复验通过；过程见 [`docs/architecture/verification.md`](docs/architecture/verification.md)。
 
 完整迁移来源与剩余项见 [`MIGRATION.md`](MIGRATION.md)；目录决策见 [`docs/adr/0001-product-layout-and-identity.md`](docs/adr/0001-product-layout-and-identity.md)。
@@ -62,6 +78,7 @@ tools/                  # 门禁、测试和迁移工具
 - [产品规划](docs/product/00-产品规划.md)
 - [独立拆出与共存清单](docs/migration/01-独立拆出与共存清单.md)
 - [QNX 开发基线](docs/architecture/qnx-debug-baseline.md)
+- [SaaS 身份、隔离与上线硬化](docs/architecture/saas.md)
 - [迁移记录](MIGRATION.md)
 
 ## 来源与许可

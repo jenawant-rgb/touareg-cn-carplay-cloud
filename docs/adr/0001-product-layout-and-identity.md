@@ -14,10 +14,10 @@ M1 为了先保存原云产品的行为等价基线，暂时沿用了来源仓�
 1. 产品代码按职责放在顶层目录：
    - `apps/api/`：FastAPI 后端（保留 `backend/` Python 包）和测试；
    - `apps/web/`：React/Vite PWA；
-   - `apps/worker/`：后续独立后台任务的预留位置；
+   - `apps/worker/`：Outbox Worker 独立进程；
    - `edge/cloudsense/`：独立 Java/J9 只读采集器；
    - `edge/cloudagent/`：独立 QNX 上传代理；
-   - `edge/updater/`：从旧项目拆出、待改造的签名升级引擎；
+   - `edge/updater/`：独立签名升级核心（尚未接入云端指令传输）；
    - `edge/installer/`：独立配置/安装工具；
    - `edge/packages/`：车机安装模块与安装底座；
    - `deploy/`：Docker/Compose/发布打包；

@@ -1,4 +1,4 @@
-"""Single-vehicle read-only cloud, with isolated loopback demonstration mode."""
+"""Multi-tenant read-only vehicle cloud, with isolated loopback demo mode."""
 
 import asyncio
 import calendar
@@ -7,12 +7,14 @@ import json
 import os
 import secrets
 import time
-from datetime import date, timedelta
+import uuid
+from datetime import date, datetime, timedelta
 from threading import Lock
 from typing import Literal
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
@@ -55,9 +57,33 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from .notifications import application_server_key, load_vapid, send_web_push
 from .observation import ParkingInterval, analyze
+from .outbox import (
+    OPS_DB,
+    claim as claim_outbox,
+    cleanup_rate_limits,
+    complete as complete_outbox,
+    enqueue as enqueue_outbox,
+    fail as fail_outbox,
+    insert_ignore,
+    outbox_events,
+    rate_limit_buckets,
+    stats as outbox_stats,
+)
+from .tenancy import (
+    CURRENT_ACCOUNT,
+    CURRENT_TIMEZONE,
+    CURRENT_VEHICLE,
+    TenantScopeError,
+    hash_secret,
+    install_tenant_guard,
+    new_enrollment_code,
+    new_token,
+    request_scope,
+)
 
 API_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -85,9 +111,104 @@ class CloudStaticFiles(StaticFiles):
 
 
 DB = MetaData()
+
+# Platform data is shared by all tenants. Vehicle data tables below all carry
+# vehicle_id and are protected by the fail-closed guard in tenancy.py.
+accounts = Table(
+    "accounts",
+    DB,
+    Column("id", String(36), primary_key=True),
+    Column("email", String(255), nullable=False, unique=True, index=True),
+    Column("password_hash", String(255), nullable=False),
+    Column("is_bootstrap", Boolean, nullable=False, default=False),
+    Column("created_at", BigInteger, nullable=False),
+)
+
+viewer_sessions = Table(
+    "viewer_sessions",
+    DB,
+    Column("token_hash", String(64), primary_key=True),
+    Column("account_id", String(36), nullable=False, index=True),
+    Column("current_vehicle_id", String(36), nullable=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("expires_at", BigInteger, nullable=False),
+)
+
+vehicles = Table(
+    "vehicles",
+    DB,
+    Column("id", String(36), primary_key=True),
+    Column("name", String(120), nullable=False),
+    Column("timezone", String(64), nullable=False, default="Asia/Shanghai"),
+    Column("created_at", BigInteger, nullable=False),
+    # VIN is optional. Only an irreversible lookup digest and a masked display
+    # value are stored; the raw VIN is never a key, credential or log field.
+    Column("vin_hash", String(64), nullable=True, index=True),
+    Column("vin_masked", String(32), nullable=True),
+)
+
+vehicle_members = Table(
+    "vehicle_members",
+    DB,
+    Column("vehicle_id", String(36), primary_key=True),
+    Column("account_id", String(36), primary_key=True),
+    Column("role", String(20), nullable=False),
+    Column("created_at", BigInteger, nullable=False),
+)
+
+devices = Table(
+    "devices",
+    DB,
+    Column("id", String(36), primary_key=True),
+    Column("vehicle_id", String(36), nullable=False, index=True),
+    Column("name", String(120), nullable=False),
+    Column("token_hash", String(64), nullable=False, unique=True, index=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("revoked_at", BigInteger, nullable=True),
+    Column("last_seen_at", BigInteger, nullable=True),
+    Column("agent_version", String(80), nullable=True),
+)
+
+enrollment_codes = Table(
+    "enrollment_codes",
+    DB,
+    Column("code_hash", String(64), primary_key=True),
+    Column("vehicle_id", String(36), nullable=False, index=True),
+    Column("created_by_account_id", String(36), nullable=False),
+    Column("created_at", BigInteger, nullable=False),
+    Column("expires_at", BigInteger, nullable=False),
+    Column("consumed_at", BigInteger, nullable=True),
+    Column("consumed_by_device_id", String(36), nullable=True),
+    Column("consumed_name", String(120), nullable=True),
+)
+
+invites = Table(
+    "invites",
+    DB,
+    Column("code_hash", String(64), primary_key=True),
+    Column("created_by_account_id", String(36), nullable=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("expires_at", BigInteger, nullable=False),
+    Column("max_uses", Integer, nullable=False),
+    Column("used", Integer, nullable=False, default=0),
+    Column("note", String(120), nullable=False, default=""),
+)
+
+audit_events = Table(
+    "audit_events",
+    DB,
+    Column("id", Integer, primary_key=True),
+    Column("account_id", String(36), nullable=True, index=True),
+    Column("vehicle_id", String(36), nullable=True, index=True),
+    Column("action", String(80), nullable=False),
+    Column("detail", String(500), nullable=False, default=""),
+    Column("created_at", BigInteger, nullable=False),
+)
+
 snapshots = Table(
     "snapshots",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("captured", BigInteger, primary_key=True),
     Column("received", BigInteger, nullable=False),
     Column("data", JSON, nullable=False),
@@ -95,6 +216,7 @@ snapshots = Table(
 failures = Table(
     "collection_failures",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("attempted", BigInteger, primary_key=True),
     Column("received", BigInteger, nullable=False),
     Column("reason", String(20), nullable=False),
@@ -103,6 +225,7 @@ probe_beats = Table(
     "probe_beats",
     DB,
     Column("id", Integer, primary_key=True),
+    Column("vehicle_id", String(36), nullable=False, index=True),
     Column("received", BigInteger, nullable=False),
     Column("seq", Integer, nullable=False),
     Column("uptime", Integer, nullable=False),
@@ -115,6 +238,7 @@ probe_beats = Table(
 settings = Table(
     "settings",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("key", String(40), primary_key=True),
     Column("value", String(500), nullable=False),
 )
@@ -124,6 +248,7 @@ passkeys = Table(
     "passkeys",
     DB,
     Column("credential_id", LargeBinary, primary_key=True),
+    Column("account_id", String(36), nullable=False, index=True),
     Column("public_key", LargeBinary, nullable=False),
     Column("sign_count", Integer, nullable=False),
     Column("created", BigInteger, nullable=False),
@@ -133,6 +258,7 @@ passkeys = Table(
 fuel_events = Table(
     "fuel_events",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("at", BigInteger, primary_key=True),
     Column("before_pct", Float, nullable=False),
     Column("after_pct", Float, nullable=False),
@@ -144,6 +270,7 @@ fuel_events = Table(
 trip_records = Table(
     "trip_records",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("start", BigInteger, primary_key=True),
     Column("end", BigInteger, nullable=False),
     Column("km", Float, nullable=False),
@@ -155,6 +282,7 @@ trip_records = Table(
 parking_place_deletions = Table(
     "parking_place_deletions",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("place", String(40), primary_key=True),
     Column("deleted_at", BigInteger, nullable=False),
 )
@@ -163,6 +291,7 @@ maintenance_alerts = Table(
     "maintenance_alerts",
     DB,
     Column("id", Integer, primary_key=True),
+    Column("vehicle_id", String(36), nullable=False, index=True),
     Column("time", BigInteger, nullable=False),
     Column("message", String(200), nullable=False),
 )
@@ -171,6 +300,7 @@ maintenance_records = Table(
     "maintenance_records",
     DB,
     Column("id", Integer, primary_key=True),
+    Column("vehicle_id", String(36), nullable=False, index=True),
     Column("service_date", String(10), nullable=True),
     Column("odo_km", Float, nullable=False),
     Column("items", JSON, nullable=False),
@@ -183,6 +313,7 @@ maintenance_records = Table(
 push_subscriptions = Table(
     "push_subscriptions",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("endpoint", String(2048), primary_key=True),
     Column("p256dh", String(200), nullable=False),
     Column("auth", String(100), nullable=False),
@@ -199,6 +330,7 @@ push_subscriptions = Table(
 push_events = Table(
     "push_events",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("key", String(120), primary_key=True),
     Column("time", BigInteger, nullable=False),
     Column("kind", String(20), nullable=False),
@@ -210,6 +342,7 @@ push_events = Table(
 daily_stats = Table(
     "daily_stats",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("day", String(10), primary_key=True),  # UTC+8 local calendar day
     Column("tire_sum", JSON, nullable=False),
     Column("tire_count", JSON, nullable=False),
@@ -230,12 +363,32 @@ daily_stats = Table(
 daily_fuel = Table(
     "daily_fuel",
     DB,
+    Column("vehicle_id", String(36), primary_key=True),
     Column("day", String(10), primary_key=True),
     Column("first_pct", Float, nullable=False),
     Column("first_at", BigInteger, nullable=False),
     Column("last_pct", Float, nullable=False),
     Column("updated_at", BigInteger, nullable=False),
 )
+
+TENANT_TABLE_NAMES = frozenset(
+    {
+        "snapshots",
+        "collection_failures",
+        "probe_beats",
+        "settings",
+        "fuel_events",
+        "trip_records",
+        "parking_place_deletions",
+        "maintenance_alerts",
+        "maintenance_records",
+        "push_subscriptions",
+        "push_events",
+        "daily_stats",
+        "daily_fuel",
+    }
+)
+MIGRATED_TABLES = tuple(sorted(TENANT_TABLE_NAMES | {"passkeys"}))
 
 
 class CollectionFailure(BaseModel):
@@ -245,7 +398,6 @@ class CollectionFailure(BaseModel):
 
 
 DAY = 86400
-LOCAL_TZ_OFFSET = 8 * 3600
 TIRE_KEYS = ("fl", "fr", "rl", "rr")
 OPENINGS = ("doorsOpen", "windowsOpen", "roofOpen", "trunkOpen")
 OPENING_LABELS = {
@@ -265,26 +417,30 @@ MAX_PUSH_SUBSCRIPTIONS = 8
 
 
 def local_day(captured):
-    return time.strftime("%Y-%m-%d", time.gmtime(int(captured) + LOCAL_TZ_OFFSET))
+    zone = ZoneInfo(CURRENT_TIMEZONE.get() or "Asia/Shanghai")
+    return datetime.fromtimestamp(int(captured), zone).date().isoformat()
 
 
 def local_date_bounds(from_date, to_date):
     """Inclusive local calendar dates -> half-open UTC epoch range."""
     if from_date is not None and to_date is not None and from_date > to_date:
         raise HTTPException(422, "开始日期不能晚于结束日期")
+    zone = ZoneInfo(CURRENT_TIMEZONE.get() or "Asia/Shanghai")
     start = (
-        calendar.timegm((from_date.year, from_date.month, from_date.day, 0, 0, 0))
-        - LOCAL_TZ_OFFSET
+        int(
+            datetime(
+                from_date.year, from_date.month, from_date.day, tzinfo=zone
+            ).timestamp()
+        )
         if from_date is not None
         else None
     )
     if to_date is not None:
         next_day = to_date + timedelta(days=1)
-        end = (
-            calendar.timegm(
-                (next_day.year, next_day.month, next_day.day, 0, 0, 0)
-            )
-            - LOCAL_TZ_OFFSET
+        end = int(
+            datetime(
+                next_day.year, next_day.month, next_day.day, tzinfo=zone
+            ).timestamp()
         )
     else:
         end = None
@@ -965,7 +1121,48 @@ def demo_actions(row, now):
 
 
 class Login(BaseModel):
-    key: str = Field(min_length=1, max_length=256)
+    model_config = ConfigDict(extra="forbid")
+    key: str | None = Field(default=None, min_length=1, max_length=256)
+    email: str | None = Field(default=None, min_length=3, max_length=255)
+    password: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class AccountCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=8, max_length=256)
+    invite_code: str | None = Field(default=None, max_length=256)
+
+
+class VehicleCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=120)
+    timezone: str = Field(default="Asia/Shanghai", max_length=64)
+
+
+class MemberAdd(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(min_length=3, max_length=255)
+    role: Literal["read_only"] = "read_only"
+
+
+class DeviceEnroll(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(min_length=8, max_length=256)
+    name: str = Field(default="车机采集模块", min_length=1, max_length=120)
+    agent_version: str | None = Field(default=None, max_length=80)
+
+
+class InviteCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    max_uses: int = Field(default=1, ge=1, le=100)
+    expires_in_days: int = Field(default=14, ge=1, le=90)
+    note: str = Field(default="", max_length=120)
+
+
+class AccountDelete(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(min_length=1, max_length=256)
 
 
 def create_app(
@@ -978,19 +1175,22 @@ def create_app(
     public_origin="",
     vapid_private_key=None,
     vapid_subject="",
+    invite_required=False,
 ):
     if not demo and (not owner or len(device) < 32 or owner == device):
         raise RuntimeError(
             "Configure a non-empty OWNER_KEY and a distinct 32+ character DEVICE_KEY"
         )
     engine = create_engine(url or "sqlite://", pool_pre_ping=True)
-    sessions = {}
+    install_tenant_guard(engine, TENANT_TABLE_NAMES)
     maintenance_lock = Lock()
     push_lock = Lock()
     demo_db = MetaData()
     live_clients = {}
     live_tasks = set()
     live_loop = None
+    default_account_id = None
+    default_vehicle_id = None
 
     def read_setting(name, default=None):
         with engine.connect() as conn:
@@ -1031,16 +1231,7 @@ def create_app(
             pass
         return TANK_CAPACITY_L
 
-    def stored_password_hash():
-        with engine.connect() as conn:
-            return conn.scalar(
-                select(settings.c.value).where(settings.c.key == "owner_password")
-            )
-
-    def password_matches(candidate):
-        stored = stored_password_hash()
-        if stored is None:
-            return secrets.compare_digest(owner.encode(), candidate.encode())
+    def password_hash_matches(stored, candidate):
         try:
             scheme, rounds, salt, digest = stored.split("$")
             if scheme != "pbkdf2_sha256":
@@ -1060,6 +1251,379 @@ def create_app(
         ).hex()
         return f"pbkdf2_sha256${rounds}${salt.hex()}${digest}"
 
+    def password_matches(account, candidate):
+        if not account:
+            return False
+        return password_hash_matches(account["password_hash"], candidate)
+
+    def membership_role_for(account_id, vehicle_id):
+        with engine.connect() as conn:
+            return conn.scalar(
+                select(vehicle_members.c.role).where(
+                    vehicle_members.c.account_id == account_id,
+                    vehicle_members.c.vehicle_id == vehicle_id,
+                )
+            )
+
+    def first_vehicle_for(conn, account_id):
+        return conn.scalar(
+            select(vehicle_members.c.vehicle_id)
+            .where(vehicle_members.c.account_id == account_id)
+            .order_by(vehicle_members.c.created_at)
+            .limit(1)
+        )
+
+    def session_context_hash(digest):
+        if not digest:
+            return None
+        with engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(viewer_sessions).where(
+                        viewer_sessions.c.token_hash == digest
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if row is None or row["expires_at"] <= time.time():
+                return None
+            vehicle_id = row["current_vehicle_id"]
+            if vehicle_id and not conn.scalar(
+                select(vehicle_members.c.role).where(
+                    vehicle_members.c.account_id == row["account_id"],
+                    vehicle_members.c.vehicle_id == vehicle_id,
+                )
+            ):
+                vehicle_id = None
+            if vehicle_id is None:
+                vehicle_id = first_vehicle_for(conn, row["account_id"])
+            return row["account_id"], vehicle_id, digest
+
+    def session_context(token):
+        return session_context_hash(hash_secret(token)) if token else None
+
+    def device_context(token):
+        if not token:
+            return None
+        with engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(devices).where(devices.c.token_hash == hash_secret(token))
+                )
+                .mappings()
+                .first()
+            )
+            if row is None or row["revoked_at"] is not None:
+                return None
+            return row["vehicle_id"]
+
+    def identity_for(req):
+        if demo:
+            return default_account_id, default_vehicle_id
+        authorization = req.headers.get("authorization", "")
+        if authorization.startswith("Bearer "):
+            vehicle_id = device_context(authorization[7:])
+            if vehicle_id:
+                return None, vehicle_id
+        session = session_context(req.cookies.get("viewer"))
+        if session is not None:
+            return session[0], session[1]
+        return None, None
+
+    def timezone_for(vehicle_id):
+        if not vehicle_id:
+            return "Asia/Shanghai"
+        with engine.connect() as conn:
+            return (
+                conn.scalar(
+                    select(vehicles.c.timezone).where(vehicles.c.id == vehicle_id)
+                )
+                or "Asia/Shanghai"
+            )
+
+    def create_session(response, account_id, vehicle_id):
+        token = new_token()
+        now = int(time.time())
+        with engine.begin() as conn:
+            conn.execute(
+                delete(viewer_sessions).where(viewer_sessions.c.expires_at <= now)
+            )
+            conn.execute(
+                viewer_sessions.insert().values(
+                    token_hash=hash_secret(token),
+                    account_id=account_id,
+                    current_vehicle_id=vehicle_id,
+                    created_at=now,
+                    expires_at=now + DAY,
+                )
+            )
+        response.set_cookie(
+            "viewer", token, secure=True, httponly=True, samesite="strict", max_age=DAY
+        )
+        return token
+
+    def set_session_vehicle(req, vehicle_id):
+        token = req.cookies.get("viewer")
+        if not token:
+            raise HTTPException(401)
+        with engine.begin() as conn:
+            changed = conn.execute(
+                update(viewer_sessions)
+                .where(viewer_sessions.c.token_hash == hash_secret(token))
+                .values(current_vehicle_id=vehicle_id)
+            )
+        if changed.rowcount != 1:
+            raise HTTPException(401)
+
+    def audit(conn, action, account_id=None, vehicle_id=None, detail=""):
+        conn.execute(
+            audit_events.insert().values(
+                action=action,
+                account_id=account_id,
+                vehicle_id=vehicle_id,
+                detail=detail[:500],
+                created_at=int(time.time()),
+            )
+        )
+
+    def delete_vehicle_rows(conn, vehicle_id):
+        for table in (
+            snapshots,
+            failures,
+            probe_beats,
+            settings,
+            fuel_events,
+            trip_records,
+            parking_place_deletions,
+            maintenance_alerts,
+            maintenance_records,
+            push_subscriptions,
+            push_events,
+            daily_stats,
+            daily_fuel,
+        ):
+            conn.execute(delete(table))
+        conn.execute(
+            delete(outbox_events).where(outbox_events.c.vehicle_id == vehicle_id)
+        )
+        conn.execute(delete(devices).where(devices.c.vehicle_id == vehicle_id))
+        conn.execute(
+            delete(enrollment_codes).where(
+                enrollment_codes.c.vehicle_id == vehicle_id
+            )
+        )
+        conn.execute(
+            delete(vehicle_members).where(vehicle_members.c.vehicle_id == vehicle_id)
+        )
+        conn.execute(
+            delete(audit_events).where(audit_events.c.vehicle_id == vehicle_id)
+        )
+        conn.execute(delete(vehicles).where(vehicles.c.id == vehicle_id))
+
+    def enforce_rate_limit(req, name, limit, window_seconds, subject=None):
+        if demo:
+            return
+        now = int(time.time())
+        window = now // window_seconds
+        bucket = (
+            f"{name}:{window}:"
+            + hash_secret(
+                subject or (req.client.host if req.client else "unknown")
+            )[:24]
+        )
+        retry_after = window_seconds - (now % window_seconds)
+        with engine.begin() as conn:
+            changed = conn.execute(
+                update(rate_limit_buckets)
+                .where(
+                    rate_limit_buckets.c.bucket == bucket,
+                    rate_limit_buckets.c.count < limit,
+                )
+                .values(
+                    count=rate_limit_buckets.c.count + 1,
+                    updated_at=now,
+                )
+            )
+            if changed.rowcount == 1:
+                return
+            existing = conn.scalar(
+                select(rate_limit_buckets.c.count).where(
+                    rate_limit_buckets.c.bucket == bucket
+                )
+            )
+            if existing is None:
+                try:
+                    conn.execute(
+                        rate_limit_buckets.insert().values(
+                            bucket=bucket, count=1, updated_at=now
+                        )
+                    )
+                    return
+                except IntegrityError:
+                    existing = limit
+            if existing is not None:
+                raise HTTPException(
+                    429,
+                    "Too many requests",
+                    headers={"Retry-After": str(max(1, retry_after))},
+                )
+
+    def prepare_schema():
+        inspector = inspect(engine)
+        existing = set(inspector.get_table_names())
+        legacy = []
+        for name in MIGRATED_TABLES:
+            if name not in existing:
+                continue
+            columns = {column["name"] for column in inspector.get_columns(name)}
+            required = "account_id" if name == "passkeys" else "vehicle_id"
+            if required not in columns:
+                legacy.append(name)
+        old_owner_password = None
+        if legacy:
+            with engine.begin() as conn:
+                if "settings" in legacy:
+                    old_owner_password = conn.scalar(
+                        text("SELECT value FROM settings WHERE key = 'owner_password'")
+                    )
+                for name in legacy:
+                    conn.execute(
+                        text(f'ALTER TABLE "{name}" RENAME TO "legacy__{name}"')
+                    )
+        DB.create_all(engine)
+        OPS_DB.create_all(engine)
+        return legacy, old_owner_password
+
+    def seed_bootstrap(old_password_hash):
+        nonlocal default_account_id, default_vehicle_id
+        now = int(time.time())
+        with engine.begin() as conn:
+            account = (
+                conn.execute(
+                    select(accounts)
+                    .where(accounts.c.is_bootstrap == True)
+                    .limit(1)
+                )
+                .mappings()
+                .first()
+            )
+            if account is None:
+                default_account_id = str(uuid.uuid4())
+                password_hash = (
+                    old_password_hash
+                    if old_password_hash
+                    else encode_password(owner if not demo else new_token())
+                )
+                conn.execute(
+                    accounts.insert().values(
+                        id=default_account_id,
+                        email="owner@selfhost.local",
+                        password_hash=password_hash,
+                        is_bootstrap=True,
+                        created_at=now,
+                    )
+                )
+                vehicle_id = str(uuid.uuid4())
+                default_vehicle_id = vehicle_id
+                conn.execute(
+                    vehicles.insert().values(
+                        id=vehicle_id,
+                        name="我的途锐",
+                        timezone="Asia/Shanghai",
+                        created_at=now,
+                    )
+                )
+                conn.execute(
+                    vehicle_members.insert().values(
+                        vehicle_id=vehicle_id,
+                        account_id=default_account_id,
+                        role="owner",
+                        created_at=now,
+                    )
+                )
+                if not demo:
+                    conn.execute(
+                        devices.insert().values(
+                            id=str(uuid.uuid4()),
+                            vehicle_id=vehicle_id,
+                            name="自建版引导设备",
+                            token_hash=hash_secret(device),
+                            created_at=now,
+                        )
+                    )
+                audit(
+                    conn,
+                    "bootstrap.created",
+                    account_id=default_account_id,
+                    vehicle_id=vehicle_id,
+                )
+            else:
+                default_account_id = account["id"]
+                default_vehicle_id = first_vehicle_for(conn, default_account_id)
+                if default_vehicle_id is None:
+                    default_vehicle_id = str(uuid.uuid4())
+                    conn.execute(
+                        vehicles.insert().values(
+                            id=default_vehicle_id,
+                            name="我的途锐",
+                            timezone="Asia/Shanghai",
+                            created_at=now,
+                        )
+                    )
+                    conn.execute(
+                        vehicle_members.insert().values(
+                            vehicle_id=default_vehicle_id,
+                            account_id=default_account_id,
+                            role="owner",
+                            created_at=now,
+                        )
+                    )
+        return default_account_id, default_vehicle_id
+
+    def copy_legacy_rows(legacy, account_id, vehicle_id):
+        if not legacy:
+            return
+        with engine.begin() as conn:
+            for name in legacy:
+                old_name = f"legacy__{name}"
+                inspector = inspect(conn)
+                old_columns = {c["name"] for c in inspector.get_columns(old_name)}
+                new_columns = {c["name"] for c in inspector.get_columns(name)}
+                owner_column = "account_id" if name == "passkeys" else "vehicle_id"
+                owner_value = account_id if name == "passkeys" else vehicle_id
+                common = sorted(
+                    (old_columns & new_columns) - {"vehicle_id", "account_id"}
+                )
+                quoted = ", ".join(f'"{column}"' for column in common)
+                if quoted:
+                    conn.execute(
+                        text(
+                            f'INSERT INTO "{name}" ("{owner_column}", {quoted}) '
+                            f'SELECT :owner_value, {quoted} FROM "{old_name}"'
+                        ),
+                        {"owner_value": owner_value},
+                    )
+                else:
+                    conn.execute(
+                        text(
+                            f'INSERT INTO "{name}" ("{owner_column}") '
+                            f'SELECT :owner_value FROM "{old_name}"'
+                        ),
+                        {"owner_value": owner_value},
+                    )
+                conn.execute(text(f'DROP TABLE "{old_name}"'))
+            # The account password is now in accounts.password_hash. Keep the
+            # per-vehicle setting table free of the old shared credential.
+            conn.execute(text("DELETE FROM settings WHERE key = 'owner_password'"))
+            audit(
+                conn,
+                "schema.migrated",
+                account_id=account_id,
+                vehicle_id=vehicle_id,
+                detail=",".join(sorted(legacy)),
+            )
+
     public_origin = (
         public_origin
         or os.getenv("PUBLIC_ORIGIN", "")
@@ -1074,13 +1638,12 @@ def create_app(
     rp_id = urlparse(public_origin).hostname or "localhost"
     webauthn_challenges = {}
 
-    def passkey_rows():
+    def passkey_rows(account_id=None):
         with engine.connect() as conn:
-            return (
-                conn.execute(select(passkeys).order_by(passkeys.c.created.desc()))
-                .mappings()
-                .all()
-            )
+            statement = select(passkeys).order_by(passkeys.c.created.desc())
+            if account_id is not None:
+                statement = statement.where(passkeys.c.account_id == account_id)
+            return conn.execute(statement).mappings().all()
 
     def remember_challenge(challenge, kind):
         now = time.time()
@@ -1104,41 +1667,27 @@ def create_app(
         except Exception:
             raise HTTPException(400, "WebAuthn challenge invalid or expired") from None
 
-    def create_session(response):
-        for token, expiry in list(sessions.items()):
-            if expiry <= time.time():
-                sessions.pop(token, None)
-        token = secrets.token_urlsafe(32)
-        sessions[token] = time.time() + DAY
-        response.set_cookie(
-            "viewer", token, secure=True, httponly=True, samesite="strict", max_age=DAY
-        )
-
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal live_loop
+        nonlocal live_loop, default_account_id, default_vehicle_id
         live_loop = asyncio.get_running_loop()
-        DB.create_all(engine)
-        with engine.begin() as conn:
-            if "deleted_at" not in {
-                column["name"]
-                for column in inspect(conn).get_columns("trip_records")
-            }:
-                conn.execute(
-                    text("ALTER TABLE trip_records ADD COLUMN deleted_at BIGINT")
-                )
-        if demo:
-            demo_db.create_all(engine)
-        with engine.begin() as conn:
-            if demo and not conn.scalar(select(snapshots.c.captured).limit(1)):
-                seed(conn, int(time.time()))
-        if demo and read_setting("trip_recording_enabled") is None:
-            write_setting("trip_recording_enabled", "1")
-            write_setting("trip_recording_since", 0)
-        migrate_legacy_maintenance()
-        if demo:
-            seed_demo_maintenance()
-        backfill_push_events()
+        legacy, old_password_hash = prepare_schema()
+        default_account_id, default_vehicle_id = seed_bootstrap(old_password_hash)
+        copy_legacy_rows(legacy, default_account_id, default_vehicle_id)
+        cleanup_rate_limits(engine)
+        with request_scope(default_account_id, default_vehicle_id):
+            if demo:
+                demo_db.create_all(engine)
+                with engine.begin() as conn:
+                    if not conn.scalar(select(snapshots.c.captured).limit(1)):
+                        seed(conn, int(time.time()))
+            if demo and read_setting("trip_recording_enabled") is None:
+                write_setting("trip_recording_enabled", "1")
+                write_setting("trip_recording_since", 0)
+            migrate_legacy_maintenance()
+            if demo:
+                seed_demo_maintenance()
+            backfill_push_events()
         yield
         live_clients.clear()
         engine.dispose()
@@ -1152,7 +1701,17 @@ def create_app(
 
     @app.middleware("http")
     async def privacy(req: Request, call_next):
-        res = await call_next(req)
+        if req.url.path.startswith("/api/"):
+            account_id, vehicle_id = await run_in_threadpool(identity_for, req)
+            timezone = (
+                await run_in_threadpool(timezone_for, vehicle_id)
+                if vehicle_id
+                else None
+            )
+        else:
+            account_id, vehicle_id, timezone = None, None, None
+        with request_scope(account_id, vehicle_id, timezone):
+            res = await call_next(req)
         if req.url.path.startswith("/api/"):
             res.headers["Cache-Control"] = "no-store"
             res.headers["Referrer-Policy"] = "no-referrer"
@@ -1168,55 +1727,892 @@ def create_app(
     def readiness():
         try:
             with engine.connect() as conn:
-                conn.execute(select(snapshots.c.captured).limit(1)).first()
+                conn.execute(select(accounts.c.id).limit(1)).first()
         except SQLAlchemyError:
             raise HTTPException(503, "Storage unavailable") from None
         return {"ok": True}
 
-    def viewer(req: Request):
-        if not demo and sessions.get(req.cookies.get("viewer"), 0) <= time.time():
+    def account_required():
+        if demo:
+            if not default_account_id:
+                raise HTTPException(401)
+            return default_account_id
+        account_id = CURRENT_ACCOUNT.get()
+        if not account_id:
             raise HTTPException(401)
+        return account_id
+
+    def viewer(account_id=Depends(account_required)):
+        if not CURRENT_VEHICLE.get():
+            raise HTTPException(409, "No vehicle selected")
+        return account_id
+
+    def editor(account_id=Depends(viewer)):
+        if membership_role_for(account_id, CURRENT_VEHICLE.get()) != "owner":
+            raise HTTPException(403, "Only the vehicle owner can change data")
+        return account_id
 
     def writer(authorization: str = Header(default="")):
-        if demo or not secrets.compare_digest(
-            authorization.encode(), ("Bearer " + device).encode()
-        ):
+        if demo or not authorization.startswith("Bearer "):
             raise HTTPException(401)
+        token = authorization[7:]
+        vehicle_id = device_context(token)
+        if not vehicle_id or vehicle_id != CURRENT_VEHICLE.get():
+            raise HTTPException(401)
+        with engine.begin() as conn:
+            conn.execute(
+                update(devices)
+                .where(
+                    devices.c.token_hash == hash_secret(token),
+                    devices.c.revoked_at.is_(None),
+                )
+                .values(last_seen_at=int(time.time()))
+            )
+        return vehicle_id
 
     @app.post("/api/session")
-    def login(data: Login, response: Response):
-        if demo or not password_matches(data.key):
+    def login(data: Login, response: Response, req: Request):
+        if demo:
             raise HTTPException(401)
-        create_session(response)
-        return {"ok": True}
+        enforce_rate_limit(req, "login", 10, 300)
+        account = None
+        if data.email is not None or data.password is not None:
+            if not data.email or not data.password:
+                raise HTTPException(401)
+            email = data.email.strip().lower()
+            with engine.connect() as conn:
+                account = (
+                    conn.execute(
+                        select(accounts).where(accounts.c.email == email)
+                    )
+                    .mappings()
+                    .first()
+                )
+            if not password_matches(account, data.password):
+                raise HTTPException(401)
+        elif data.key is not None:
+            with engine.connect() as conn:
+                account = (
+                    conn.execute(
+                        select(accounts)
+                        .where(accounts.c.is_bootstrap == True)
+                        .limit(1)
+                    )
+                    .mappings()
+                    .first()
+                )
+            if not password_matches(account, data.key):
+                raise HTTPException(401)
+        else:
+            raise HTTPException(401)
+        with engine.connect() as conn:
+            vehicle_id = first_vehicle_for(conn, account["id"])
+        create_session(response, account["id"], vehicle_id)
+        return {
+            "ok": True,
+            "accountId": account["id"],
+            "vehicleId": vehicle_id,
+        }
 
     @app.delete("/api/session")
     def logout(req: Request, response: Response):
-        sessions.pop(req.cookies.get("viewer"), None)
+        token = req.cookies.get("viewer")
+        if token:
+            with engine.begin() as conn:
+                conn.execute(
+                    delete(viewer_sessions).where(
+                        viewer_sessions.c.token_hash == hash_secret(token)
+                    )
+                )
         response.delete_cookie("viewer", secure=True, httponly=True, samesite="strict")
         return {"ok": True}
 
-    @app.post("/api/password", dependencies=[Depends(viewer)])
+    @app.post("/api/v1/accounts")
+    def register(payload: AccountCreate, response: Response, req: Request):
+        if demo:
+            raise HTTPException(404)
+        enforce_rate_limit(req, "register", 20, 3600)
+        email = payload.email.strip().lower()
+        if (
+            "@" not in email
+            or email.startswith("@")
+            or email.endswith("@")
+            or " " in email
+        ):
+            raise HTTPException(422, "Invalid email address")
+        now = int(time.time())
+        account_id = str(uuid.uuid4())
+        vehicle_id = str(uuid.uuid4())
+        try:
+            with engine.begin() as conn:
+                invite = None
+                if payload.invite_code:
+                    invite = (
+                        conn.execute(
+                            select(invites).where(
+                                invites.c.code_hash
+                                == hash_secret(payload.invite_code)
+                            )
+                        )
+                        .mappings()
+                        .first()
+                    )
+                    if (
+                        invite is None
+                        or invite["expires_at"] <= now
+                        or invite["used"] >= invite["max_uses"]
+                    ):
+                        raise HTTPException(403, "Invite invalid or expired")
+                elif invite_required:
+                    raise HTTPException(403, "An invite is required")
+                if conn.scalar(
+                    select(accounts.c.id).where(accounts.c.email == email)
+                ):
+                    raise HTTPException(409, "Email already registered")
+                conn.execute(
+                    accounts.insert().values(
+                        id=account_id,
+                        email=email,
+                        password_hash=encode_password(payload.password),
+                        is_bootstrap=False,
+                        created_at=now,
+                    )
+                )
+                conn.execute(
+                    vehicles.insert().values(
+                        id=vehicle_id,
+                        name="我的途锐",
+                        timezone="Asia/Shanghai",
+                        created_at=now,
+                    )
+                )
+                conn.execute(
+                    vehicle_members.insert().values(
+                        vehicle_id=vehicle_id,
+                        account_id=account_id,
+                        role="owner",
+                        created_at=now,
+                    )
+                )
+                if invite is not None:
+                    updated = conn.execute(
+                        update(invites)
+                        .where(
+                            invites.c.code_hash == invite["code_hash"],
+                            invites.c.used < invites.c.max_uses,
+                        )
+                        .values(used=invites.c.used + 1)
+                    )
+                    if updated.rowcount != 1:
+                        raise HTTPException(403, "Invite already used")
+                audit(conn, "account.created", account_id=account_id, vehicle_id=vehicle_id)
+        except IntegrityError:
+            raise HTTPException(409, "Email already registered") from None
+        create_session(response, account_id, vehicle_id)
+        return {"ok": True, "accountId": account_id, "vehicleId": vehicle_id}
+
+    @app.post("/api/password", dependencies=[Depends(account_required)])
     def change_password(payload: PasswordChange, req: Request):
         if demo:
             raise HTTPException(404)
-        if not password_matches(payload.current):
+        account_id = CURRENT_ACCOUNT.get()
+        with engine.connect() as conn:
+            account = (
+                conn.execute(
+                    select(accounts).where(accounts.c.id == account_id)
+                )
+                .mappings()
+                .first()
+            )
+        if not password_matches(account, payload.current):
             raise HTTPException(400, "当前密码不正确")
         if secrets.compare_digest(payload.current, payload.new):
             raise HTTPException(400, "新密码不能与当前密码相同")
-        value = encode_password(payload.new)
-        with engine.begin() as conn:
-            conn.execute(delete(settings).where(settings.c.key == "owner_password"))
-            conn.execute(settings.insert().values(key="owner_password", value=value))
         token = req.cookies.get("viewer")
-        for other in list(sessions):
-            if other != token:
-                sessions.pop(other, None)
-        if token:
-            sessions[token] = time.time() + DAY
+        token_hash = hash_secret(token) if token else ""
+        with engine.begin() as conn:
+            conn.execute(
+                update(accounts)
+                .where(accounts.c.id == account_id)
+                .values(password_hash=encode_password(payload.new))
+            )
+            conn.execute(
+                delete(viewer_sessions).where(
+                    viewer_sessions.c.account_id == account_id,
+                    viewer_sessions.c.token_hash != token_hash,
+                )
+            )
+            if token:
+                conn.execute(
+                    update(viewer_sessions)
+                    .where(viewer_sessions.c.token_hash == token_hash)
+                    .values(expires_at=int(time.time()) + DAY)
+                )
         return {"ok": True}
 
-    @app.post("/api/alerts/seen", dependencies=[Depends(viewer)])
+    def vehicle_role(account_id, vehicle_id):
+        with engine.connect() as conn:
+            return conn.scalar(
+                select(vehicle_members.c.role).where(
+                    vehicle_members.c.account_id == account_id,
+                    vehicle_members.c.vehicle_id == vehicle_id,
+                )
+            )
+
+    @app.get("/api/v1/me")
+    def me(account_id=Depends(account_required)):
+        with engine.connect() as conn:
+            account = (
+                conn.execute(select(accounts).where(accounts.c.id == account_id))
+                .mappings()
+                .first()
+            )
+            memberships = (
+                conn.execute(
+                    select(vehicle_members)
+                    .where(vehicle_members.c.account_id == account_id)
+                    .order_by(vehicle_members.c.created_at)
+                )
+                .mappings()
+                .all()
+            )
+            current = CURRENT_VEHICLE.get()
+            items = []
+            for membership in memberships:
+                vehicle = (
+                    conn.execute(
+                        select(vehicles).where(
+                            vehicles.c.id == membership["vehicle_id"]
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+                if vehicle is None:
+                    continue
+                items.append(
+                    {
+                        "id": vehicle["id"],
+                        "name": vehicle["name"],
+                        "timezone": vehicle["timezone"],
+                        "role": membership["role"],
+                        "current": vehicle["id"] == current,
+                    }
+                )
+        return {
+            "account": {"id": account["id"], "email": account["email"]},
+            "vehicles": items,
+            "currentVehicleId": current,
+        }
+
+    @app.post("/api/v1/vehicles", status_code=201)
+    def create_vehicle(payload: VehicleCreate, req: Request, account_id=Depends(account_required)):
+        try:
+            ZoneInfo(payload.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise HTTPException(422, "Unknown timezone") from None
+        now = int(time.time())
+        vehicle_id = str(uuid.uuid4())
+        with engine.begin() as conn:
+            conn.execute(
+                vehicles.insert().values(
+                    id=vehicle_id,
+                    name=payload.name.strip(),
+                    timezone=payload.timezone,
+                    created_at=now,
+                )
+            )
+            conn.execute(
+                vehicle_members.insert().values(
+                    vehicle_id=vehicle_id,
+                    account_id=account_id,
+                    role="owner",
+                    created_at=now,
+                )
+            )
+            audit(
+                conn,
+                "vehicle.created",
+                account_id=account_id,
+                vehicle_id=vehicle_id,
+            )
+        set_session_vehicle(req, vehicle_id)
+        return {"ok": True, "id": vehicle_id, "name": payload.name.strip()}
+
+    @app.post("/api/v1/vehicles/{vehicle_id}/select")
+    def select_vehicle(vehicle_id: str, req: Request, account_id=Depends(account_required)):
+        if vehicle_role(account_id, vehicle_id) is None:
+            raise HTTPException(404)
+        set_session_vehicle(req, vehicle_id)
+        return {"ok": True, "currentVehicleId": vehicle_id}
+
+    @app.post("/api/v1/vehicles/{vehicle_id}/enrollment-codes", status_code=201)
+    def create_enrollment_code(vehicle_id: str, account_id=Depends(account_required)):
+        role = vehicle_role(account_id, vehicle_id)
+        if role is None:
+            raise HTTPException(404)
+        if role != "owner":
+            raise HTTPException(403)
+        now = int(time.time())
+        code = new_enrollment_code()
+        expires_at = now + 600
+        with engine.begin() as conn:
+            conn.execute(
+                enrollment_codes.insert().values(
+                    code_hash=hash_secret(code),
+                    vehicle_id=vehicle_id,
+                    created_by_account_id=account_id,
+                    created_at=now,
+                    expires_at=expires_at,
+                )
+            )
+            conn.execute(
+                delete(enrollment_codes).where(
+                    enrollment_codes.c.expires_at < now - DAY
+                )
+            )
+            audit(
+                conn,
+                "enrollment.created",
+                account_id=account_id,
+                vehicle_id=vehicle_id,
+            )
+        return {
+            "ok": True,
+            "code": code,
+            "expiresAt": expires_at,
+            "vehicleId": vehicle_id,
+        }
+
+    @app.post("/api/v1/devices/enroll")
+    def enroll_device(payload: DeviceEnroll, req: Request):
+        enforce_rate_limit(req, "enroll", 20, 600)
+        now = int(time.time())
+        device_id = str(uuid.uuid4())
+        token = new_token()
+        with engine.begin() as conn:
+            code = (
+                conn.execute(
+                    select(enrollment_codes).where(
+                        enrollment_codes.c.code_hash == hash_secret(payload.code)
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if code is None or code["expires_at"] <= now or code["consumed_at"]:
+                raise HTTPException(409, "Enrollment code invalid, used or expired")
+            changed = conn.execute(
+                update(enrollment_codes)
+                .where(
+                    enrollment_codes.c.code_hash == code["code_hash"],
+                    enrollment_codes.c.consumed_at.is_(None),
+                    enrollment_codes.c.expires_at > now,
+                )
+                .values(
+                    consumed_at=now,
+                    consumed_by_device_id=device_id,
+                    consumed_name=payload.name.strip(),
+                )
+            )
+            if changed.rowcount != 1:
+                raise HTTPException(409, "Enrollment code invalid, used or expired")
+            conn.execute(
+                devices.insert().values(
+                    id=device_id,
+                    vehicle_id=code["vehicle_id"],
+                    name=payload.name.strip(),
+                    token_hash=hash_secret(token),
+                    created_at=now,
+                    agent_version=payload.agent_version,
+                )
+            )
+            audit(
+                conn,
+                "device.enrolled",
+                vehicle_id=code["vehicle_id"],
+                detail=device_id,
+            )
+        return {
+            "ok": True,
+            "deviceId": device_id,
+            "vehicleId": code["vehicle_id"],
+            "token": token,
+        }
+
+    @app.get("/api/v1/vehicles/{vehicle_id}/devices")
+    def list_devices(vehicle_id: str, account_id=Depends(account_required)):
+        if vehicle_role(account_id, vehicle_id) is None:
+            raise HTTPException(404)
+        with engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(devices)
+                    .where(devices.c.vehicle_id == vehicle_id)
+                    .order_by(devices.c.created_at)
+                )
+                .mappings()
+                .all()
+            )
+        return {
+            "devices": [
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "createdAt": row["created_at"],
+                    "revokedAt": row["revoked_at"],
+                    "lastSeenAt": row["last_seen_at"],
+                    "agentVersion": row["agent_version"],
+                }
+                for row in rows
+            ]
+        }
+
+    @app.post("/api/v1/vehicles/{vehicle_id}/devices/{device_id}/revoke")
+    def revoke_device(
+        vehicle_id: str, device_id: str, account_id=Depends(account_required)
+    ):
+        role = vehicle_role(account_id, vehicle_id)
+        if role is None:
+            raise HTTPException(404)
+        if role != "owner":
+            raise HTTPException(403)
+        now = int(time.time())
+        with engine.begin() as conn:
+            changed = conn.execute(
+                update(devices)
+                .where(
+                    devices.c.id == device_id,
+                    devices.c.vehicle_id == vehicle_id,
+                    devices.c.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
+            )
+            if changed.rowcount != 1:
+                raise HTTPException(404)
+            audit(
+                conn,
+                "device.revoked",
+                account_id=account_id,
+                vehicle_id=vehicle_id,
+                detail=device_id,
+            )
+        return {"ok": True}
+
+    @app.get("/api/v1/vehicles/{vehicle_id}/members")
+    def list_members(vehicle_id: str, account_id=Depends(account_required)):
+        if vehicle_role(account_id, vehicle_id) is None:
+            raise HTTPException(404)
+        with engine.connect() as conn:
+            memberships = (
+                conn.execute(
+                    select(vehicle_members)
+                    .where(vehicle_members.c.vehicle_id == vehicle_id)
+                    .order_by(vehicle_members.c.created_at)
+                )
+                .mappings()
+                .all()
+            )
+            result = []
+            for membership in memberships:
+                account = (
+                    conn.execute(
+                        select(accounts).where(
+                            accounts.c.id == membership["account_id"]
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+                if account is not None:
+                    result.append(
+                        {
+                            "accountId": account["id"],
+                            "email": account["email"],
+                            "role": membership["role"],
+                        }
+                    )
+        return {"members": result}
+
+    @app.post("/api/v1/vehicles/{vehicle_id}/members", status_code=201)
+    def add_member(
+        vehicle_id: str, payload: MemberAdd, account_id=Depends(account_required)
+    ):
+        role = vehicle_role(account_id, vehicle_id)
+        if role is None:
+            raise HTTPException(404)
+        if role != "owner":
+            raise HTTPException(403)
+        email = payload.email.strip().lower()
+        now = int(time.time())
+        with engine.begin() as conn:
+            member = (
+                conn.execute(select(accounts).where(accounts.c.email == email))
+                .mappings()
+                .first()
+            )
+            if member is None:
+                raise HTTPException(404, "Account not found")
+            existing = conn.scalar(
+                select(vehicle_members.c.role).where(
+                    vehicle_members.c.vehicle_id == vehicle_id,
+                    vehicle_members.c.account_id == member["id"],
+                )
+            )
+            if existing is not None:
+                raise HTTPException(409, "Account is already a member")
+            inserted = insert_ignore(
+                conn,
+                vehicle_members,
+                dict(
+                    vehicle_id=vehicle_id,
+                    account_id=member["id"],
+                    role="read_only",
+                    created_at=now,
+                ),
+                ("vehicle_id", "account_id"),
+            )
+            if not inserted:
+                raise HTTPException(409, "Account is already a member")
+            audit(
+                conn,
+                "member.added",
+                account_id=account_id,
+                vehicle_id=vehicle_id,
+                detail=member["id"],
+            )
+        return {"ok": True, "accountId": member["id"], "role": "read_only"}
+
+    @app.delete("/api/v1/vehicles/{vehicle_id}/members/{member_account_id}")
+    def remove_member(
+        vehicle_id: str, member_account_id: str, account_id=Depends(account_required)
+    ):
+        role = vehicle_role(account_id, vehicle_id)
+        if role is None:
+            raise HTTPException(404)
+        if role != "owner":
+            raise HTTPException(403)
+        with engine.begin() as conn:
+            target_role = conn.scalar(
+                select(vehicle_members.c.role).where(
+                    vehicle_members.c.vehicle_id == vehicle_id,
+                    vehicle_members.c.account_id == member_account_id,
+                )
+            )
+            if target_role is None:
+                raise HTTPException(404)
+            if target_role == "owner":
+                raise HTTPException(400, "The owner cannot be removed")
+            conn.execute(
+                delete(vehicle_members).where(
+                    vehicle_members.c.vehicle_id == vehicle_id,
+                    vehicle_members.c.account_id == member_account_id,
+                )
+            )
+            audit(
+                conn,
+                "member.removed",
+                account_id=account_id,
+                vehicle_id=vehicle_id,
+                detail=member_account_id,
+            )
+        return {"ok": True}
+
+    @app.post("/api/v1/invites", status_code=201)
+    def create_invite(payload: InviteCreate, account_id=Depends(account_required)):
+        with engine.connect() as conn:
+            bootstrap = conn.scalar(
+                select(accounts.c.is_bootstrap).where(accounts.c.id == account_id)
+            )
+        if not bootstrap:
+            raise HTTPException(403)
+        now = int(time.time())
+        code = new_enrollment_code()
+        with engine.begin() as conn:
+            conn.execute(
+                invites.insert().values(
+                    code_hash=hash_secret(code),
+                    created_by_account_id=account_id,
+                    created_at=now,
+                    expires_at=now + payload.expires_in_days * DAY,
+                    max_uses=payload.max_uses,
+                    used=0,
+                    note=payload.note,
+                )
+            )
+            audit(conn, "invite.created", account_id=account_id)
+        return {
+            "ok": True,
+            "code": code,
+            "maxUses": payload.max_uses,
+            "expiresAt": now + payload.expires_in_days * DAY,
+        }
+
+    @app.get("/api/v1/metrics")
+    def operational_metrics(account_id=Depends(account_required)):
+        with engine.connect() as conn:
+            bootstrap = conn.scalar(
+                select(accounts.c.is_bootstrap).where(accounts.c.id == account_id)
+            )
+        if not bootstrap:
+            raise HTTPException(403)
+        now = int(time.time())
+        with engine.connect() as conn:
+            accounts_count = conn.scalar(
+                select(func.count()).select_from(accounts)
+            )
+            vehicles_count = conn.scalar(
+                select(func.count()).select_from(vehicles)
+            )
+            active_devices = conn.scalar(
+                select(func.count()).select_from(devices).where(
+                    devices.c.revoked_at.is_(None)
+                )
+            )
+            active_sessions = conn.scalar(
+                select(func.count()).select_from(viewer_sessions).where(
+                    viewer_sessions.c.expires_at > now
+                )
+            )
+            vehicle_ids = conn.execute(select(vehicles.c.id)).scalars().all()
+        snapshots_count = 0
+        latest_snapshot = None
+        for vehicle_id in vehicle_ids:
+            with request_scope(account_id, vehicle_id), engine.connect() as conn:
+                snapshots_count += int(
+                    conn.scalar(select(func.count()).select_from(snapshots)) or 0
+                )
+                latest = conn.scalar(select(func.max(snapshots.c.received)))
+                if latest is not None and (
+                    latest_snapshot is None or latest > latest_snapshot
+                ):
+                    latest_snapshot = latest
+        queue = outbox_stats(engine)
+        return {
+            "ok": True,
+            "now": now,
+            "accounts": int(accounts_count or 0),
+            "vehicles": int(vehicles_count or 0),
+            "activeDevices": int(active_devices or 0),
+            "activeSessions": int(active_sessions or 0),
+            "snapshots": int(snapshots_count or 0),
+            "latestSnapshotAt": latest_snapshot,
+            "outbox": queue,
+        }
+
+    @app.get("/api/v1/export")
+    def export_account_data(account_id=Depends(account_required)):
+        with engine.connect() as conn:
+            account = (
+                conn.execute(select(accounts).where(accounts.c.id == account_id))
+                .mappings()
+                .first()
+            )
+            memberships = (
+                conn.execute(
+                    select(vehicle_members)
+                    .where(vehicle_members.c.account_id == account_id)
+                    .order_by(vehicle_members.c.created_at)
+                )
+                .mappings()
+                .all()
+            )
+        result = {
+            "exportedAt": int(time.time()),
+            "account": {"id": account["id"], "email": account["email"]},
+            "vehicles": [],
+        }
+        for membership in memberships:
+            vehicle_id = membership["vehicle_id"]
+            with request_scope(account_id, vehicle_id), engine.connect() as conn:
+                vehicle = (
+                    conn.execute(select(vehicles).where(vehicles.c.id == vehicle_id))
+                    .mappings()
+                    .first()
+                )
+                if vehicle is None:
+                    continue
+                item = {
+                    "id": vehicle["id"],
+                    "name": vehicle["name"],
+                    "timezone": vehicle["timezone"],
+                    "createdAt": vehicle["created_at"],
+                    "role": membership["role"],
+                    "snapshots": conn.execute(
+                        select(snapshots).order_by(snapshots.c.captured)
+                    )
+                    .mappings()
+                    .all(),
+                    "collectionFailures": conn.execute(
+                        select(failures).order_by(failures.c.attempted)
+                    )
+                    .mappings()
+                    .all(),
+                    "probeBeats": conn.execute(
+                        select(probe_beats).order_by(probe_beats.c.id)
+                    )
+                    .mappings()
+                    .all(),
+                    "fuelEvents": conn.execute(
+                        select(fuel_events).order_by(fuel_events.c.at)
+                    )
+                    .mappings()
+                    .all(),
+                    "trips": conn.execute(
+                        select(trip_records).order_by(trip_records.c.start)
+                    )
+                    .mappings()
+                    .all(),
+                    "parkingPlaceDeletions": conn.execute(
+                        select(parking_place_deletions)
+                    )
+                    .mappings()
+                    .all(),
+                    "maintenanceAlerts": conn.execute(
+                        select(maintenance_alerts).order_by(maintenance_alerts.c.time)
+                    )
+                    .mappings()
+                    .all(),
+                    "maintenanceRecords": conn.execute(
+                        select(maintenance_records).order_by(
+                            maintenance_records.c.created_at
+                        )
+                    )
+                    .mappings()
+                    .all(),
+                    "dailyStats": conn.execute(
+                        select(daily_stats).order_by(daily_stats.c.day)
+                    )
+                    .mappings()
+                    .all(),
+                    "dailyFuel": conn.execute(
+                        select(daily_fuel).order_by(daily_fuel.c.day)
+                    )
+                    .mappings()
+                    .all(),
+                    "settings": conn.execute(
+                        select(settings).order_by(settings.c.key)
+                    )
+                    .mappings()
+                    .all(),
+                    "devices": [
+                        {
+                            "id": row["id"],
+                            "name": row["name"],
+                            "createdAt": row["created_at"],
+                            "revokedAt": row["revoked_at"],
+                            "lastSeenAt": row["last_seen_at"],
+                            "agentVersion": row["agent_version"],
+                        }
+                        for row in conn.execute(
+                            select(devices)
+                            .where(devices.c.vehicle_id == vehicle_id)
+                            .order_by(devices.c.created_at)
+                        )
+                        .mappings()
+                        .all()
+                    ],
+                }
+            result["vehicles"].append(item)
+        body = json.dumps(jsonable_encoder(result), ensure_ascii=False)
+        return Response(
+            content=body,
+            media_type="application/json",
+            headers={
+                "Content-Disposition": 'attachment; filename="cloud-touareg-export.json"'
+            },
+        )
+
+    @app.delete("/api/v1/vehicles/{vehicle_id}")
+    def delete_vehicle(
+        vehicle_id: str, req: Request, account_id=Depends(account_required)
+    ):
+        if demo:
+            raise HTTPException(404)
+        role = vehicle_role(account_id, vehicle_id)
+        if role is None:
+            raise HTTPException(404)
+        if role != "owner":
+            raise HTTPException(403)
+        with engine.connect() as conn:
+            owned = conn.scalar(
+                select(func.count())
+                .select_from(vehicle_members)
+                .where(
+                    vehicle_members.c.account_id == account_id,
+                    vehicle_members.c.role == "owner",
+                )
+            )
+        if int(owned or 0) <= 1:
+            raise HTTPException(409, "Keep at least one vehicle; delete the account instead")
+        with request_scope(account_id, vehicle_id):
+            with engine.begin() as conn:
+                delete_vehicle_rows(conn, vehicle_id)
+        with engine.connect() as conn:
+            next_vehicle = first_vehicle_for(conn, account_id)
+        set_session_vehicle(req, next_vehicle)
+        return {"ok": True}
+
+    @app.delete("/api/v1/account")
+    def delete_account(
+        payload: AccountDelete,
+        req: Request,
+        response: Response,
+        account_id=Depends(account_required),
+    ):
+        if demo:
+            raise HTTPException(404)
+        with engine.connect() as conn:
+            account = (
+                conn.execute(select(accounts).where(accounts.c.id == account_id))
+                .mappings()
+                .first()
+            )
+        if not password_matches(account, payload.password):
+            raise HTTPException(400, "Password is incorrect")
+        with engine.connect() as conn:
+            memberships = (
+                conn.execute(
+                    select(vehicle_members).where(
+                        vehicle_members.c.account_id == account_id
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        for membership in memberships:
+            if membership["role"] == "owner":
+                with request_scope(account_id, membership["vehicle_id"]):
+                    with engine.begin() as conn:
+                        delete_vehicle_rows(conn, membership["vehicle_id"])
+        with engine.begin() as conn:
+            conn.execute(
+                delete(vehicle_members).where(
+                    vehicle_members.c.account_id == account_id
+                )
+            )
+            conn.execute(
+                delete(enrollment_codes).where(
+                    enrollment_codes.c.created_by_account_id == account_id
+                )
+            )
+            conn.execute(
+                delete(invites).where(invites.c.created_by_account_id == account_id)
+            )
+            conn.execute(delete(passkeys).where(passkeys.c.account_id == account_id))
+            conn.execute(
+                delete(viewer_sessions).where(
+                    viewer_sessions.c.account_id == account_id
+                )
+            )
+            conn.execute(
+                delete(audit_events).where(audit_events.c.account_id == account_id)
+            )
+            conn.execute(delete(accounts).where(accounts.c.id == account_id))
+        response.delete_cookie("viewer", secure=True, httponly=True, samesite="strict")
+        return {"ok": True}
+
+    @app.post("/api/alerts/seen", dependencies=[Depends(editor)])
     def alerts_seen():
         seen = int(time.time())
         write_setting("alerts_seen_at", seen)
@@ -1232,7 +2628,7 @@ def create_app(
             subscriptions=int(count or 0),
         )
 
-    @app.post("/api/push/subscribe", dependencies=[Depends(viewer)])
+    @app.post("/api/push/subscribe", dependencies=[Depends(editor)])
     def push_subscribe(payload: PushSubscription):
         if vapid is None:
             raise HTTPException(503, "Push is not configured")
@@ -1251,17 +2647,22 @@ def create_app(
                 )
                 if (count or 0) >= MAX_PUSH_SUBSCRIPTIONS:
                     raise HTTPException(409, "Too many push subscriptions")
-                conn.execute(
-                    push_subscriptions.insert().values(
+                inserted = insert_ignore(
+                    conn,
+                    push_subscriptions,
+                    dict(
                         endpoint=payload.endpoint,
                         p256dh=payload.keys.p256dh,
                         auth=payload.keys.auth,
                         created=now,
                         updated=now,
                         failures=0,
-                    )
+                    ),
+                    ("vehicle_id", "endpoint"),
                 )
             else:
+                inserted = False
+            if not inserted:
                 conn.execute(
                     update(push_subscriptions)
                     .where(push_subscriptions.c.endpoint == payload.endpoint)
@@ -1275,7 +2676,7 @@ def create_app(
             total = conn.scalar(select(func.count()).select_from(push_subscriptions))
         return dict(ok=True, subscriptions=int(total or 0))
 
-    @app.post("/api/push/unsubscribe", dependencies=[Depends(viewer)])
+    @app.post("/api/push/unsubscribe", dependencies=[Depends(editor)])
     def push_unsubscribe(payload: PushUnsubscribe):
         with engine.begin() as conn:
             conn.execute(
@@ -1285,7 +2686,7 @@ def create_app(
             )
         return {"ok": True}
 
-    @app.post("/api/push/test", dependencies=[Depends(viewer)])
+    @app.post("/api/push/test", dependencies=[Depends(editor)])
     def push_test():
         if vapid is None:
             raise HTTPException(503, "Push is not configured")
@@ -1303,19 +2704,20 @@ def create_app(
                     title="测试通知",
                     message="这是一条测试通知，手机推送已开启。",
                 )
-            ]
+            ],
+            durable=False,
         )
         if result["sent"] == 0:
             raise HTTPException(502, "Push delivery failed")
         return dict(ok=True, **result)
 
-    @app.post("/api/tank-capacity", dependencies=[Depends(viewer)])
+    @app.post("/api/tank-capacity", dependencies=[Depends(editor)])
     def set_tank_capacity(payload: TankCapacity):
         write_setting("tank_capacity_l", payload.capacityL)
         notify_live()
         return {"ok": True, "capacityL": payload.capacityL}
 
-    @app.post("/api/trip-recording", dependencies=[Depends(viewer)])
+    @app.post("/api/trip-recording", dependencies=[Depends(editor)])
     def set_trip_recording(payload: TripRecording):
         now = int(time.time())
         if payload.enabled:
@@ -1327,7 +2729,7 @@ def create_app(
         notify_live()
         return {"ok": True, "enabled": payload.enabled}
 
-    @app.post("/api/maintenance", dependencies=[Depends(viewer)])
+    @app.post("/api/maintenance", dependencies=[Depends(editor)])
     def set_maintenance(payload: Maintenance, background_tasks: BackgroundTasks):
         unchanged = (
             read_setting("service_last_odo_km") == str(payload.lastOdoKm)
@@ -1342,7 +2744,12 @@ def create_app(
         if event is not None:
             new_events = queue_new_push_events([event])
         if new_events and vapid is not None:
-            background_tasks.add_task(dispatch_push_events, new_events)
+            background_tasks.add_task(
+                dispatch_push_events,
+                new_events,
+                CURRENT_VEHICLE.get(),
+                CURRENT_ACCOUNT.get(),
+            )
         notify_live()
         return {"ok": True}
 
@@ -1386,7 +2793,7 @@ def create_app(
     def list_maintenance_records():
         return {"records": get_maintenance_records()}
 
-    @app.post("/api/maintenance/records", dependencies=[Depends(viewer)])
+    @app.post("/api/maintenance/records", dependencies=[Depends(editor)])
     def create_maintenance_record(
         payload: MaintenanceRecordIn, background_tasks: BackgroundTasks
     ):
@@ -1397,11 +2804,16 @@ def create_app(
         if event is not None:
             new_events = queue_new_push_events([event])
         if new_events and vapid is not None:
-            background_tasks.add_task(dispatch_push_events, new_events)
+            background_tasks.add_task(
+                dispatch_push_events,
+                new_events,
+                CURRENT_VEHICLE.get(),
+                CURRENT_ACCOUNT.get(),
+            )
         notify_live()
         return {"ok": True, "id": record_id}
 
-    @app.put("/api/maintenance/records/{record_id}", dependencies=[Depends(viewer)])
+    @app.put("/api/maintenance/records/{record_id}", dependencies=[Depends(editor)])
     def update_maintenance_record(
         record_id: int,
         payload: MaintenanceRecordIn,
@@ -1428,12 +2840,17 @@ def create_app(
         if event is not None:
             new_events = queue_new_push_events([event])
         if new_events and vapid is not None:
-            background_tasks.add_task(dispatch_push_events, new_events)
+            background_tasks.add_task(
+                dispatch_push_events,
+                new_events,
+                CURRENT_VEHICLE.get(),
+                CURRENT_ACCOUNT.get(),
+            )
         notify_live()
         return {"ok": True}
 
     @app.delete(
-        "/api/maintenance/records/{record_id}", dependencies=[Depends(viewer)]
+        "/api/maintenance/records/{record_id}", dependencies=[Depends(editor)]
     )
     def delete_maintenance_record(
         record_id: int, background_tasks: BackgroundTasks
@@ -1451,7 +2868,12 @@ def create_app(
         if event is not None:
             new_events = queue_new_push_events([event])
         if new_events and vapid is not None:
-            background_tasks.add_task(dispatch_push_events, new_events)
+            background_tasks.add_task(
+                dispatch_push_events,
+                new_events,
+                CURRENT_VEHICLE.get(),
+                CURRENT_ACCOUNT.get(),
+            )
         notify_live()
         return {"ok": True}
 
@@ -1461,16 +2883,23 @@ def create_app(
 
     @app.post("/api/webauthn/register/options", dependencies=[Depends(viewer)])
     def webauthn_register_options():
+        account_id = CURRENT_ACCOUNT.get()
         existing = [
             PublicKeyCredentialDescriptor(id=bytes(row["credential_id"]))
-            for row in passkey_rows()
+            for row in passkey_rows(account_id)
         ]
+        with engine.connect() as conn:
+            account = (
+                conn.execute(select(accounts).where(accounts.c.id == account_id))
+                .mappings()
+                .first()
+            )
         options = generate_registration_options(
             rp_id=rp_id,
             rp_name="云·途锐",
-            user_id=b"touareg-owner-v1",
-            user_name="owner",
-            user_display_name="车主",
+            user_id=account_id.encode(),
+            user_name=account["email"],
+            user_display_name=account["email"],
             timeout=60000,
             attestation=AttestationConveyancePreference.NONE,
             authenticator_selection=AuthenticatorSelectionCriteria(
@@ -1486,6 +2915,7 @@ def create_app(
 
     @app.post("/api/webauthn/register/verify", dependencies=[Depends(viewer)])
     def webauthn_register_verify(payload: dict):
+        account_id = CURRENT_ACCOUNT.get()
         challenge = consume_challenge(payload, "register")
         try:
             verified = verify_registration_response(
@@ -1500,12 +2930,14 @@ def create_app(
         with engine.begin() as conn:
             conn.execute(
                 delete(passkeys).where(
-                    passkeys.c.credential_id == verified.credential_id
+                    passkeys.c.credential_id == verified.credential_id,
+                    passkeys.c.account_id == account_id,
                 )
             )
             conn.execute(
                 passkeys.insert().values(
                     credential_id=verified.credential_id,
+                    account_id=account_id,
                     public_key=verified.credential_public_key,
                     sign_count=verified.sign_count,
                     created=int(time.time()),
@@ -1560,13 +2992,15 @@ def create_app(
                 .where(passkeys.c.credential_id == row["credential_id"])
                 .values(sign_count=verified.new_sign_count)
             )
-        create_session(response)
+            vehicle_id = first_vehicle_for(conn, row["account_id"])
+        create_session(response, row["account_id"], vehicle_id)
         return {"ok": True}
 
     @app.post("/api/webauthn/remove", dependencies=[Depends(viewer)])
     def webauthn_remove():
+        account_id = CURRENT_ACCOUNT.get()
         with engine.begin() as conn:
-            conn.execute(delete(passkeys))
+            conn.execute(delete(passkeys).where(passkeys.c.account_id == account_id))
         return {"ok": True, "count": 0}
 
     @app.post("/api/collection-failures", dependencies=[Depends(writer)])
@@ -1591,7 +3025,10 @@ def create_app(
         return {"ok": True}
 
     @app.post("/api/snapshots", dependencies=[Depends(writer)])
-    def ingest(upload: Upload, background_tasks: BackgroundTasks):
+    def ingest(upload: Upload, background_tasks: BackgroundTasks, req: Request):
+        enforce_rate_limit(
+            req, "ingest", 600, 60, subject=CURRENT_VEHICLE.get()
+        )
         now = int(time.time())
         if not now - DAY <= upload.captured <= now + 5:
             raise HTTPException(422, "Invalid capture time")
@@ -1814,7 +3251,7 @@ def create_app(
             notify_live()
             return {"ok": True}
 
-    @app.post("/api/observation", dependencies=[Depends(viewer)])
+    @app.post("/api/observation", dependencies=[Depends(editor)])
     def observation(interval: ParkingInterval):
         with engine.connect() as conn:
             result = analyze(conn, snapshots, interval, int(time.time()))
@@ -2185,9 +3622,14 @@ def create_app(
 
 
     def week_summary(daily, now):
-        clock = time.gmtime(now + LOCAL_TZ_OFFSET)
-        today_start = now - (clock.tm_hour * 3600 + clock.tm_min * 60 + clock.tm_sec)
-        start_epoch = today_start - clock.tm_wday * DAY
+        zone = ZoneInfo(CURRENT_TIMEZONE.get() or "Asia/Shanghai")
+        clock = datetime.fromtimestamp(now, zone)
+        week_start = clock.date() - timedelta(days=clock.weekday())
+        start_epoch = int(
+            datetime(
+                week_start.year, week_start.month, week_start.day, tzinfo=zone
+            ).timestamp()
+        )
         start_day = local_day(start_epoch)
         days = [d for d in daily if d["day"] >= start_day]
         with engine.connect() as conn:
@@ -2812,7 +4254,7 @@ def create_app(
             for row in rows
         ]
 
-    def queue_new_push_events(events):
+    def queue_new_push_events(events, durable=True):
         unique = {}
         for event in events:
             unique.setdefault(event["key"], event)
@@ -2825,26 +4267,58 @@ def create_app(
             for event in unique.values():
                 if event["key"] in existing:
                     continue
-                conn.execute(
-                    push_events.insert().values(
+                inserted = insert_ignore(
+                    conn,
+                    push_events,
+                    dict(
                         key=event["key"],
                         time=int(event["time"]),
                         kind=str(event.get("kind", "alert"))[:20],
                         message=str(event["message"])[:300],
                         created=now,
-                    )
+                    ),
+                    ("vehicle_id", "key"),
                 )
+                if not inserted:
+                    continue
+                if durable and vapid is not None:
+                    enqueue_outbox(
+                        conn,
+                        CURRENT_VEHICLE.get(),
+                        "push.dispatch",
+                        event["key"],
+                        event,
+                        now,
+                    )
                 queued.append(event)
             conn.execute(
                 delete(push_events).where(push_events.c.created < now - 90 * DAY)
             )
         return queued
 
-    def dispatch_push_events(events):
+    def dispatch_push_events(
+        events, vehicle_id=None, account_id=None, durable=True
+    ):
         """Best-effort fan-out; runs after the ingest response when possible."""
+        if vehicle_id is not None and CURRENT_VEHICLE.get() != vehicle_id:
+            with request_scope(account_id, vehicle_id):
+                return dispatch_push_events(events, durable=durable)
         result = dict(sent=0, failed=0, removed=0)
         if vapid is None or not events:
             return result
+        worker_id = "inline:" + str(uuid.uuid4())
+        claimed_rows = []
+        if durable:
+            claimed_rows = claim_outbox(
+                engine,
+                worker_id,
+                limit=len(events),
+                kind="push.dispatch",
+                keys=[event["key"] for event in events],
+            )
+            events = [row["payload"] for row in claimed_rows]
+            if not events:
+                return result
         with engine.connect() as conn:
             subscriptions = conn.execute(select(push_subscriptions)).mappings().all()
         now = int(time.time())
@@ -2895,12 +4369,24 @@ def create_app(
                             )
                             .values(last_success=now, failures=0)
                         )
+        if durable:
+            for row in claimed_rows:
+                if result["failed"]:
+                    fail_outbox(
+                        engine,
+                        row,
+                        worker_id,
+                        "push delivery failed; retry is safe because pushes are at-least-once",
+                    )
+                else:
+                    complete_outbox(engine, row["id"], worker_id)
         return result
 
     def backfill_push_events():
         """Mark existing reminders as handled so upgrades never replay history."""
         queue_new_push_events(
-            snapshot_alert_events(recent_rows()) + maintenance_push_events()
+            snapshot_alert_events(recent_rows()) + maintenance_push_events(),
+            durable=False,
         )
 
     def process_snapshot_change(rows, background_tasks):
@@ -2911,7 +4397,12 @@ def create_app(
             events.append(maintenance_event)
         queued = queue_new_push_events(events)
         if queued and vapid is not None and background_tasks is not None:
-            background_tasks.add_task(dispatch_push_events, queued)
+            background_tasks.add_task(
+                dispatch_push_events,
+                queued,
+                CURRENT_VEHICLE.get(),
+                CURRENT_ACCOUNT.get(),
+            )
         return queued
 
 
@@ -3302,7 +4793,7 @@ def create_app(
                 return trip
         raise HTTPException(404, "行程不存在或已超出保留范围")
 
-    @app.delete("/api/trip/{start}", dependencies=[Depends(viewer)])
+    @app.delete("/api/trip/{start}", dependencies=[Depends(editor)])
     def delete_trip(start: int):
         now = int(time.time())
         with engine.begin() as conn:
@@ -3322,7 +4813,7 @@ def create_app(
         notify_live()
         return {"ok": True, "start": start}
 
-    @app.delete("/api/parking-place", dependencies=[Depends(viewer)])
+    @app.delete("/api/parking-place", dependencies=[Depends(editor)])
     def delete_parking_place(place: ParkingPlaceDelete):
         key = parking_place_key(place.lat, place.lon)
         with engine.begin() as conn:
@@ -3348,23 +4839,48 @@ def create_app(
     async def broadcast_live():
         if not live_clients:
             return
-        try:
-            payload = await asyncio.to_thread(dashboard_payload)
-            text = live_json(payload)
-        except Exception:
-            return
-        for ws, token in list(live_clients.items()):
-            if not demo and sessions.get(token, 0) <= time.time():
-                live_clients.pop(ws, None)
-                try:
-                    await ws.close(code=4401)
-                except Exception:
-                    pass
-                continue
+        groups = {}
+        for ws, info in list(live_clients.items()):
+            if not demo:
+                current = await asyncio.to_thread(
+                    session_context_hash, info["token_hash"]
+                )
+                if current is None:
+                    live_clients.pop(ws, None)
+                    try:
+                        await ws.close(code=4401)
+                    except Exception:
+                        pass
+                    continue
+                if (current[0], current[1]) != (
+                    info["account_id"],
+                    info["vehicle_id"],
+                ):
+                    live_clients.pop(ws, None)
+                    try:
+                        await ws.close(code=4001)
+                    except Exception:
+                        pass
+                    continue
+            groups.setdefault(info["vehicle_id"], []).append(ws)
+        for vehicle_id, sockets in groups.items():
+            scope_account = next(
+                info["account_id"]
+                for info in live_clients.values()
+                if info["vehicle_id"] == vehicle_id
+            )
             try:
-                await ws.send_text(text)
+                vehicle_zone = await asyncio.to_thread(timezone_for, vehicle_id)
+                with request_scope(scope_account, vehicle_id, vehicle_zone):
+                    payload = await asyncio.to_thread(dashboard_payload)
+                text = live_json(payload)
             except Exception:
-                live_clients.pop(ws, None)
+                continue
+            for ws in sockets:
+                try:
+                    await ws.send_text(text)
+                except Exception:
+                    live_clients.pop(ws, None)
 
     def notify_live():
         loop = live_loop
@@ -3390,22 +4906,41 @@ def create_app(
             await websocket.close(code=1008)
             return
         token = websocket.cookies.get("viewer")
-        if not demo and sessions.get(token, 0) <= time.time():
-            await websocket.close(code=4401)
-            return
-        await websocket.accept()
-        live_clients[websocket] = token
-        try:
-            await websocket.send_text(
-                live_json(await asyncio.to_thread(dashboard_payload))
+        if demo:
+            account_id, vehicle_id, digest = (
+                default_account_id,
+                default_vehicle_id,
+                None,
             )
+        else:
+            session = session_context(token)
+            if session is None:
+                await websocket.close(code=4401)
+                return
+            account_id, vehicle_id, digest = session
+        await websocket.accept()
+        live_clients[websocket] = {
+            "token_hash": digest,
+            "account_id": account_id,
+            "vehicle_id": vehicle_id,
+        }
+        try:
+            vehicle_zone = await asyncio.to_thread(timezone_for, vehicle_id)
+            with request_scope(account_id, vehicle_id, vehicle_zone):
+                initial = await asyncio.to_thread(dashboard_payload)
+            await websocket.send_text(live_json(initial))
             while True:
                 try:
                     message = await asyncio.wait_for(websocket.receive_text(), 25)
                 except asyncio.TimeoutError:
-                    if not demo and sessions.get(token, 0) <= time.time():
-                        await websocket.close(code=4401)
-                        break
+                    if not demo:
+                        current = session_context_hash(digest)
+                        if current is None:
+                            await websocket.close(code=4401)
+                            break
+                        if current[1] != vehicle_id:
+                            await websocket.close(code=4001)
+                            break
                     continue
                 try:
                     incoming = json.loads(message)
@@ -3439,4 +4974,5 @@ def app():
         os.getenv("PUBLIC_ORIGIN", ""),
         os.getenv("VAPID_PRIVATE_KEY", ""),
         os.getenv("VAPID_SUBJECT", ""),
+        os.getenv("INVITE_REQUIRED", "") == "1",
     )

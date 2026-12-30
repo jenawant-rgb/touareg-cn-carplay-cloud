@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCAN = (
     "apps/api/backend",
     "apps/web",
+    "apps/worker",
     "edge/cloudagent",
     "edge/cloudsense/src",
     "edge/cloudsense/build.sh",

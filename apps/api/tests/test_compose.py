@@ -54,6 +54,7 @@ def test_container_stack(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
     for key in ("OWNER_KEY", "DEVICE_KEY", "DB_PASS"):
         env[key] = secrets.token_hex(32)
+    env["PUBLIC_ORIGIN"] = "http://127.0.0.1:8787"
     override = tmp_path / "isolated.yaml"
     override.write_text("""services:
   web:
