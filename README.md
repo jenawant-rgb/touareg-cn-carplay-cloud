@@ -52,6 +52,7 @@ tools/                  # 门禁、测试和迁移工具
 - 运行时独立性扫描：`python3 tools/check_independence.py` 通过（306 个运行文件）；产品运行/构建/测试树中不再保留旧 relay 或快捷指令导入依赖。
 - 车机脚本：QNX Shell 门禁通过；`cloudtouareg-agent` 通过 ARMv7 ABI 检查并可在新布局中重新编译；`CloudTouaregSense` 通过 J9 门禁。
 - 升级核心主机单测 `tools/tests/test_updater.c`：通过（签名/错钥匙/篡改/旧模块拒绝、安装回滚与事务目录隔离）。
+- 另在全新临时目录克隆本仓库、重新创建 `.venv` 并从包源安装 Python/npm 依赖后，以上测试、QNX 重编、J9 与 ABI 门禁全部复验通过；过程见 [`docs/architecture/verification.md`](docs/architecture/verification.md)。
 
 完整迁移来源与剩余项见 [`MIGRATION.md`](MIGRATION.md)；目录决策见 [`docs/adr/0001-product-layout-and-identity.md`](docs/adr/0001-product-layout-and-identity.md)。
 

@@ -3,6 +3,7 @@
 - [产品规划](product/00-产品规划.md)
 - [独立拆出与共存清单](migration/01-独立拆出与共存清单.md)
 - [QNX 6.6 开发基线](architecture/qnx-debug-baseline.md)
+- [独立构建与测试验证](architecture/verification.md)
 - [关键决策：目录与独立命名](adr/0001-product-layout-and-identity.md)
 - [迁移记录](../MIGRATION.md)
 - [迁移时的未提交文档快照](migration/worktree-2026-12-30/MANIFEST.txt)

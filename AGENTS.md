@@ -16,6 +16,7 @@
 4. 旧模块迁移、恢复和来源说明只能放在显式标记的迁移/参考路径，不能进入默认运行路径或发布包。
 5. 旧产品许可证、作者署名、附加条款和来源说明必须保留；不能把“独立产品”实现成删除版权信息。
 6. 运行时、安装或打包改动后运行 `python3 tools/check_independence.py`。`relay.py`、`import_snapshot.py`、`tools/shortcuts/` 已归档到 `docs/migration/legacy-tools/`；新增运行、构建或测试代码不能再次引入旧模块、旧域名或旧端点。
+7. 提交前用 `sh tools/verify.sh` 跑完整基线；改到车机构建或发布产物时用 `sh tools/verify.sh --build`。干净环境要求见 [`docs/architecture/verification.md`](docs/architecture/verification.md)。
 
 ## 3. 车机开发门禁
 

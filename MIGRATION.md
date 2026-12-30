@@ -107,6 +107,24 @@
 | `cc -std=c99 -Wall -Wextra -Werror -I. tools/tests/test_updater.c` | 通过（签名、旧模块拒绝、安装、回滚、独立状态目录） |
 | 新代理二进制字符串检查 | 未命中 `cloudprobe`/`VoiceClimate`/`mytouareg`/`6001`/`cloudsense`/`probe.conf` 等旧标识 |
 
+### 干净克隆验证（2026-12-30）
+
+以新仓库单独克隆到 `/tmp/touareg-cloud-verify`，新建 `apps/api/.venv` 并从 PyPI
+安装 requirements/pytest、在 `apps/web` 重新 `npm ci`（使用可写的临时缓存），
+不借用原仓库或旧 `.venv`/`node_modules`，重新执行所有测试与门禁：
+
+- API：`66 passed, 2 skipped`
+- PWA：`11 passed`，生产构建成功
+- 安装/配置/打包/工具：`32 passed, 4 subtests passed`
+- 升级核心：`ALL PASSED`
+- 独立性扫描：306 个运行文件通过，无例外
+- QNX Shell：10 个脚本通过
+- agent QNX 重编 + ABI：通过
+- collector 源码重编 + J9：通过
+
+验证流程已固化为 [`tools/verify.sh`](tools/verify.sh)，细节见
+[`docs/architecture/verification.md`](docs/architecture/verification.md)。
+
 ## 许可
 
 迁入的代码和文档保留原仓库的 PolyForm Noncommercial License 1.0.0、附加条款、作者署名及第三方声明；见根目录 `LICENSE` 与 `docs/licenses/`。当前项目暂不收费；以后如需变现，必须先确认授权范围。
