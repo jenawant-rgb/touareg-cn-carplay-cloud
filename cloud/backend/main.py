@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
@@ -265,6 +265,34 @@ MAX_PUSH_SUBSCRIPTIONS = 8
 
 def local_day(captured):
     return time.strftime("%Y-%m-%d", time.gmtime(int(captured) + LOCAL_TZ_OFFSET))
+
+
+def local_date_bounds(from_date, to_date):
+    """Inclusive local calendar dates -> half-open UTC epoch range."""
+    if from_date is not None and to_date is not None and from_date > to_date:
+        raise HTTPException(422, "开始日期不能晚于结束日期")
+    start = (
+        calendar.timegm((from_date.year, from_date.month, from_date.day, 0, 0, 0))
+        - LOCAL_TZ_OFFSET
+        if from_date is not None
+        else None
+    )
+    if to_date is not None:
+        next_day = to_date + timedelta(days=1)
+        end = (
+            calendar.timegm(
+                (next_day.year, next_day.month, next_day.day, 0, 0, 0)
+            )
+            - LOCAL_TZ_OFFSET
+        )
+    else:
+        end = None
+    return start, end
+
+
+def page_window(total, page, page_size):
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    return max(1, min(page, total_pages)), total_pages
 
 
 def parking_place_key(lat, lon):
@@ -3094,6 +3122,141 @@ def create_app(
                 if amap_key
                 else None
             ),
+        )
+
+    @app.get("/api/history", dependencies=[Depends(viewer)])
+    def history_page(
+        page: int = Query(1, ge=1),
+        page_size: int = Query(10, ge=1, le=100, alias="pageSize"),
+        from_date: date | None = Query(None, alias="from"),
+        to_date: date | None = Query(None, alias="to"),
+    ):
+        now = int(time.time())
+        start, end = local_date_bounds(from_date, to_date)
+        conditions = [snapshots.c.captured >= now - 30 * DAY]
+        if start is not None:
+            conditions.append(snapshots.c.captured >= start)
+        if end is not None:
+            conditions.append(snapshots.c.captured < end)
+        with engine.connect() as conn:
+            total = (
+                conn.scalar(
+                    select(func.count()).select_from(snapshots).where(*conditions)
+                )
+                or 0
+            )
+            current, total_pages = page_window(total, page, page_size)
+            rows = (
+                conn.execute(
+                    select(snapshots)
+                    .where(*conditions)
+                    .order_by(snapshots.c.captured.desc())
+                    .offset((current - 1) * page_size)
+                    .limit(page_size)
+                )
+                .mappings()
+                .all()
+            )
+        return dict(
+            items=[dict(row) for row in rows],
+            page=current,
+            pageSize=page_size,
+            total=total,
+            totalPages=total_pages,
+        )
+
+    @app.get("/api/trips", dependencies=[Depends(viewer)])
+    def trips_page(
+        page: int = Query(1, ge=1),
+        page_size: int = Query(10, ge=1, le=100, alias="pageSize"),
+        from_date: date | None = Query(None, alias="from"),
+        to_date: date | None = Query(None, alias="to"),
+    ):
+        start, end = local_date_bounds(from_date, to_date)
+        conditions = [trip_records.c.deleted_at.is_(None)]
+        if start is not None:
+            conditions.append(trip_records.c.start >= start)
+        if end is not None:
+            conditions.append(trip_records.c.start < end)
+        with engine.connect() as conn:
+            total = (
+                conn.scalar(
+                    select(func.count()).select_from(trip_records).where(*conditions)
+                )
+                or 0
+            )
+            current, total_pages = page_window(total, page, page_size)
+            payloads = (
+                conn.execute(
+                    select(trip_records.c.payload)
+                    .where(*conditions)
+                    .order_by(trip_records.c.start.desc())
+                    .offset((current - 1) * page_size)
+                    .limit(page_size)
+                )
+                .scalars()
+                .all()
+            )
+        items = [
+            {key: value for key, value in payload.items() if key != "track"}
+            for payload in payloads
+        ]
+        return dict(
+            items=items,
+            page=current,
+            pageSize=page_size,
+            total=total,
+            totalPages=total_pages,
+        )
+
+    @app.get("/api/fuel-events", dependencies=[Depends(viewer)])
+    def fuel_events_page(
+        page: int = Query(1, ge=1),
+        page_size: int = Query(10, ge=1, le=100, alias="pageSize"),
+        from_date: date | None = Query(None, alias="from"),
+        to_date: date | None = Query(None, alias="to"),
+    ):
+        start, end = local_date_bounds(from_date, to_date)
+        with engine.connect() as conn:
+            raw = (
+                conn.execute(select(fuel_events).order_by(fuel_events.c.at))
+                .mappings()
+                .all()
+            )
+        tank = tank_capacity()
+        events = []
+        previous = None
+        for row in raw:
+            event = dict(row)
+            event["liters_est"] = round(
+                (event["after_pct"] - event["before_pct"]) / 100 * tank, 1
+            )
+            distance = None
+            avg = None
+            if (
+                previous is not None
+                and event.get("odo_km") is not None
+                and previous.get("odo_km") is not None
+            ):
+                distance = round(event["odo_km"] - previous["odo_km"], 1)
+                if distance > 0:
+                    avg = round(event["liters_est"] / distance * 100, 1)
+            events.append(dict(event, distanceKm=distance, avgL100=avg))
+            previous = event
+        if start is not None:
+            events = [event for event in events if event["at"] >= start]
+        if end is not None:
+            events = [event for event in events if event["at"] < end]
+        ordered = list(reversed(events))
+        total = len(ordered)
+        current, total_pages = page_window(total, page, page_size)
+        offset = (current - 1) * page_size
+        return dict(
+            items=ordered[offset : offset + page_size],
+            page=current,
+            pageSize=page_size,
+            total=total,
+            totalPages=total_pages,
         )
 
     @app.get("/api/dashboard", dependencies=[Depends(viewer)])

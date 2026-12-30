@@ -42,6 +42,7 @@ import {
 } from "lucide-react";
 import "./style.css";
 import { MaintenanceForm, MaintenancePage } from "./Maintenance.jsx";
+import { DateRangeFilter, Pagination } from "./Pagination.jsx";
 
 const tabs = [
   [CarFront, "车况", "status"],
@@ -108,6 +109,69 @@ async function api(path, method = "GET", body) {
   });
   if (!response.ok) throw Error(String(response.status));
   return response.json();
+}
+const RECORDS_PAGE_SIZE = 10;
+
+function usePagedList(path, enabled, refreshKey) {
+  const [page, setPage] = useState(1);
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(false);
+  const [reloadToken, setReloadToken] = useState(0);
+
+  useEffect(() => {
+    if (!enabled) return;
+    if (from && to && from > to) {
+      setError(true);
+      setLoading(false);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    setError(false);
+    const params = new URLSearchParams({
+      page: String(page),
+      pageSize: String(RECORDS_PAGE_SIZE),
+    });
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    api(path + "?" + params.toString())
+      .then((result) => {
+        if (!active) return;
+        setData(result);
+        setLoading(false);
+        if (result.page !== page) setPage(result.page);
+      })
+      .catch(() => {
+        if (!active) return;
+        setError(true);
+        setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [path, enabled, page, from, to, reloadToken, refreshKey]);
+
+  return {
+    page,
+    from,
+    to,
+    items: data?.items || [],
+    total: data?.total ?? 0,
+    totalPages: data?.totalPages ?? 1,
+    loaded: data !== null,
+    loading,
+    error,
+    setPage,
+    setRange: (nextFrom, nextTo) => {
+      setFrom(nextFrom);
+      setTo(nextTo);
+      setPage(1);
+    },
+    retry: () => setReloadToken((value) => value + 1),
+  };
 }
 let modalScrollLocks = 0;
 let savedModalScroll = null;
@@ -842,25 +906,58 @@ function Status({ row, now, parking, open, stale, controls, reload, amap, mainte
     </>
   );
 }
-function Records({ items, open, mode, onDelete }) {
+function Records({ items, open, mode, onDelete, refreshKey }) {
+  const remote = mode === "history" || mode === "trips";
+  const list = usePagedList(mode, remote, refreshKey);
+  const sectionRef = useRef(null);
   const title =
     mode === "history"
       ? "历史快照"
       : mode === "trips"
         ? "行程记录"
         : "用车提醒";
+  const shownItems = remote ? list.items : items;
+  const hasRange = Boolean(list.from || list.to);
+  const goToPage = (next) => {
+    list.setPage(next);
+    sectionRef.current?.scrollIntoView({ block: "start" });
+  };
+  const changeRange = (from, to) => {
+    list.setRange(from, to);
+    sectionRef.current?.scrollIntoView({ block: "start" });
+  };
   return (
-    <section>
+    <section ref={sectionRef} aria-busy={remote ? list.loading : undefined}>
       <h2>{title}</h2>
       <small>
         {mode === "history"
-          ? "最近 60 次采集 · 点击查看详情"
+          ? "近 30 天 · 点击查看详情"
           : mode === "trips"
             ? "按连续移动与停车读数估算，数据中断可能漏记。"
             : "停车时门窗未关、油量 / 胎压越过低阈值，或保养剩余里程到达提醒节点时记录。"}
+        {remote && list.loaded && !list.error ? ` · 共 ${list.total} 条` : ""}
       </small>
-      {!items.length && <div className="empty">暂无记录</div>}
-      {items.map((r) =>
+      {remote && (
+        <DateRangeFilter from={list.from} to={list.to} onChange={changeRange} />
+      )}
+      {remote && list.error ? (
+        <div className="notice" role="alert">
+          <CloudOff size={18} aria-hidden="true" />
+          <span>记录加载失败。</span>
+          <button type="button" className="link" onClick={list.retry}>
+            重试
+          </button>
+        </div>
+      ) : !shownItems.length ? (
+        <div className="empty">
+          {remote && !list.loaded
+            ? "正在加载…"
+            : remote && hasRange
+              ? "该日期范围内没有记录"
+              : "暂无记录"}
+        </div>
+      ) : null}
+      {!list.error && shownItems.map((r) =>
         mode === "trips" ? (
           <div className="record trip-record" key={r.start}>
             <button
@@ -893,7 +990,9 @@ function Records({ items, open, mode, onDelete }) {
               className="trip-delete"
               aria-label={`删除行程 ${date(r.start)}`}
               title="删除行程"
-              onClick={() => onDelete(r.start)}
+              onClick={async () => {
+                if (await onDelete(r.start)) list.retry();
+              }}
             >
               <Trash2 size={18} aria-hidden="true" />
             </button>
@@ -927,6 +1026,13 @@ function Records({ items, open, mode, onDelete }) {
             <ChevronRight />
           </button>
         ),
+      )}
+      {remote && list.loaded && !list.error && list.total > 0 && (
+        <Pagination
+          page={list.page}
+          totalPages={list.totalPages}
+          onChange={goToPage}
+        />
       )}
     </section>
   );
@@ -1474,6 +1580,16 @@ function Bars({ items, unit }) {
 }
 
 function FuelAnalytics({ data, trips, analytics, latest }) {
+  const initialEvents = data?.events || [];
+  const fuelVersion = data
+    ? `${initialEvents.length}:${initialEvents[initialEvents.length - 1]?.at ?? ""}:${data.tankCapacityL}`
+    : "";
+  const fuelList = usePagedList(
+    "fuel-events",
+    Boolean(data) && initialEvents.length > 0,
+    fuelVersion,
+  );
+  const fuelCardRef = useRef(null);
   if (!data) return (
     <div className="analysis-page">
       <div className="analysis-head">
@@ -1484,7 +1600,7 @@ function FuelAnalytics({ data, trips, analytics, latest }) {
       </section>
     </div>
   );
-  const events = data.events || [];
+  const events = initialEvents;
   const summary = data.summary || {};
   const series = data.series || [];
   const monthly = [];
@@ -1504,6 +1620,14 @@ function FuelAnalytics({ data, trips, analytics, latest }) {
   const tire = analytics?.tire;
   const tireDays = tire?.days || [];
   const tireCols = [["fl", "左前"], ["fr", "右前"], ["rl", "左后"], ["rr", "右后"]];
+  const goToFuelPage = (next) => {
+    fuelList.setPage(next);
+    fuelCardRef.current?.scrollIntoView({ block: "start" });
+  };
+  const changeFuelRange = (from, to) => {
+    fuelList.setRange(from, to);
+    fuelCardRef.current?.scrollIntoView({ block: "start" });
+  };
   return (
     <div className="analysis-page">
       <div className="analysis-head">
@@ -1627,20 +1751,61 @@ function FuelAnalytics({ data, trips, analytics, latest }) {
       <Bars items={monthly} unit="km" />
       </section>
       {events.length > 0 && (
-        <section className="analysis-card">
+        <section
+          className="analysis-card"
+          ref={fuelCardRef}
+          aria-busy={fuelList.loading}
+        >
           <h3>
             <ClipboardList size={18} aria-hidden="true" />
-            加油记录
+            加油记录{" "}
+            <small>
+              {fuelList.loaded && !fuelList.error
+                ? `${fuelList.total} 条`
+                : fuelList.loading
+                  ? "加载中…"
+                  : ""}
+            </small>
           </h3>
-          <div className="fuel-events">
-            {events.slice().reverse().map((e) => (
-              <p key={e.at}>
-                <b>{date(e.at)}</b>
-                <span>{e.before_pct}% → {e.after_pct}% · 约 {e.liters_est} L</span>
-                {e.distanceKm != null && <small>上次加油后 {e.distanceKm} km · {e.avgL100 != null ? e.avgL100 + " L/100km" : "油耗样本不足"}</small>}
-              </p>
-            ))}
-          </div>
+          <DateRangeFilter
+            from={fuelList.from}
+            to={fuelList.to}
+            onChange={changeFuelRange}
+          />
+          {fuelList.error ? (
+            <div className="notice" role="alert">
+              <CloudOff size={18} aria-hidden="true" />
+              <span>加油记录加载失败。</span>
+              <button type="button" className="link" onClick={fuelList.retry}>
+                重试
+              </button>
+            </div>
+          ) : !fuelList.items.length ? (
+            <div className="chart-empty">
+              {!fuelList.loaded
+                ? "正在加载…"
+                : fuelList.from || fuelList.to
+                  ? "该日期范围内没有加油记录"
+                  : "暂无记录"}
+            </div>
+          ) : (
+            <div className="fuel-events">
+              {fuelList.items.map((e) => (
+                <p key={e.at}>
+                  <b>{date(e.at)}</b>
+                  <span>{e.before_pct}% → {e.after_pct}% · 约 {e.liters_est} L</span>
+                  {e.distanceKm != null && <small>上次加油后 {e.distanceKm} km · {e.avgL100 != null ? e.avgL100 + " L/100km" : "油耗样本不足"}</small>}
+                </p>
+              ))}
+            </div>
+          )}
+          {fuelList.loaded && !fuelList.error && fuelList.total > 0 && (
+            <Pagination
+              page={fuelList.page}
+              totalPages={fuelList.totalPages}
+              onChange={goToFuelPage}
+            />
+          )}
         </section>
       )}
     </div>
@@ -2016,17 +2181,20 @@ function App() {
     }
   }
   async function deleteTrip(start) {
-    if (!window.confirm("确认删除这条行程记录？")) return;
+    if (!window.confirm("确认删除这条行程记录？")) return false;
     try {
       await api("trip/" + start, "DELETE");
       if (detail?.start === start) show(null);
       await reload();
+      return true;
     } catch (e) {
       if (e.message === "404") {
         if (detail?.start === start) show(null);
         await reload();
+        return true;
       } else {
         window.alert("删除失败，请稍后重试。");
+        return false;
       }
     }
   }
@@ -2229,6 +2397,7 @@ function App() {
               mode="trips"
               open={show}
               onDelete={deleteTrip}
+              refreshKey={`${state.trips.length}:${state.trips[0]?.start ?? ""}`}
             />
           )}
           {tab === "fuel" && <FuelAnalytics data={state.fuel} trips={state.trips} analytics={state.analytics} latest={row?.data} />}
@@ -2329,7 +2498,12 @@ function App() {
             </button>
             <div className="dialog-body">
             {detail === "history" ? (
-              <Records mode="history" items={state.history} open={show} />
+              <Records
+                mode="history"
+                items={state.history}
+                open={show}
+                refreshKey={state.history[0]?.captured ?? 0}
+              />
             ) : detail === "alerts" ? (
               <Records mode="alerts" items={state.alerts} />
             ) : detail?.kind === "maintenance-form" ? (

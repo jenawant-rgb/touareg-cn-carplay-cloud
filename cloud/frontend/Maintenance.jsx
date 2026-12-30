@@ -15,6 +15,7 @@ import {
   TriangleAlert,
   Wrench,
 } from "lucide-react";
+import { DateField } from "./DateField.jsx";
 
 const fmtNumber = (value) =>
   value == null ? "—" : Math.round(value).toLocaleString("zh-CN");
@@ -605,27 +606,13 @@ export function MaintenanceForm({
         <div className="maintenance-form-row">
           <label>
             保养日期
-            <span className={"maintenance-date-control" + (unknownDate ? " disabled" : "")}>
-              <span className="maintenance-date-value" aria-hidden="true">
-                {date ? date.replace(/-/g, "/") : "选择日期"}
-              </span>
-              <CalendarDays size={18} aria-hidden="true" />
-              <input
-                type="date"
-                value={date}
-                max={today}
-                disabled={unknownDate}
-                aria-label="保养日期"
-                onChange={(event) => setDate(event.target.value)}
-                onClick={(event) => {
-                  if (typeof event.currentTarget.showPicker === "function") {
-                    try {
-                      event.currentTarget.showPicker();
-                    } catch {}
-                  }
-                }}
-              />
-            </span>
+            <DateField
+              value={date}
+              max={today}
+              disabled={unknownDate}
+              onChange={setDate}
+              ariaLabel="保养日期"
+            />
           </label>
           <label>
             保养里程（km）
