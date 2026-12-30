@@ -179,39 +179,6 @@ def test_demo(tmp_path):
         assert len(c.get("/api/dashboard").json()["trips"]) == 4
 
 
-def test_relay():
-    import httpx
-    from backend.relay import forward
-    import json
-
-    def local(r):
-        assert r.method == "GET" and r.url.path == "/api/car/snapshot"
-        assert r.headers["X-Pin"] == "local-only" and "Authorization" not in r.headers
-        return httpx.Response(200, json=sample(0)["snapshot"])
-
-    def remote(r):
-        assert (
-            r.headers["Authorization"] == "Bearer " + DEVICE
-            and "X-Pin" not in r.headers
-        )
-        assert b"private" not in r.content
-        assert json.loads(r.content)["snapshot"]["fuelPct"] == 0
-        return httpx.Response(200, json={"ok": True})
-
-    with (
-        httpx.Client(transport=httpx.MockTransport(local)) as car,
-        httpx.Client(transport=httpx.MockTransport(remote)) as cloud,
-    ):
-        forward(
-            car,
-            cloud,
-            "http://10.174.189.1:8080",
-            "https://example.org",
-            "local-only",
-            DEVICE,
-        )
-
-
 def test_production_read_only(client):
     assert client.post("/api/session", json={"key": OWNER}).is_success
     for idx, known in enumerate((True, False)):
@@ -262,102 +229,6 @@ def test_simulation(tmp_path):
         assert view()["controls"]["history"] == []
 
 
-def test_check_local(monkeypatch, capsys):
-    import httpx
-    from backend import relay
-
-    seen = []
-
-    def local(r):
-        seen.append((r.method, str(r.url)))
-        return httpx.Response(200, json=sample(0)["snapshot"])
-
-    transport = httpx.MockTransport(local)
-    factory = httpx.Client
-    monkeypatch.setattr(
-        httpx, "Client", lambda **kwargs: factory(transport=transport, **kwargs)
-    )
-    monkeypatch.setenv("CAR_PIN", "secret-local")
-    monkeypatch.setenv("CAR_IP", "192.168.1.8")
-    monkeypatch.delenv("CLOUD_URL", raising=False)
-    monkeypatch.delenv("DEVICE_KEY", raising=False)
-    monkeypatch.setattr("sys.argv", ["relay", "--check"])
-    relay.main()
-    assert seen == [("GET", "http://192.168.1.8:8080/api/car/snapshot")]
-    output = capsys.readouterr().out
-    assert "油量 有读数" in output and "门锁 未知" in output
-    assert "secret-local" not in output and "discard" not in output
-
-
-def test_observe_local(monkeypatch, capsys):
-    import httpx
-    from backend import relay
-
-    replies = iter(
-        [
-            sample(0)["snapshot"],
-            sample(0, doorsOpen=True)["snapshot"],
-            sample(0, airOpeningsKnown=False)["snapshot"],
-            sample(0, doorsOpen=False)["snapshot"],
-            None,
-            sample(0, doorsOpen=True, lockKnown=True, locked=False)["snapshot"],
-            sample(0, doorsOpen=False, lockKnown=True, locked=True)["snapshot"],
-        ]
-    )
-    calls = []
-
-    def car(req):
-        calls.append((req.method, str(req.url)))
-        body = next(replies)
-        if body is None:
-            raise httpx.ReadTimeout("secret-local")
-        return httpx.Response(200, json=body)
-
-    original = httpx.Client
-    monkeypatch.setattr(
-        httpx,
-        "Client",
-        lambda **kwargs: original(transport=httpx.MockTransport(car), **kwargs),
-    )
-    monkeypatch.setenv("CAR_PIN", "secret-local")
-    monkeypatch.setenv("CAR_IP", "192.168.1.8")
-    monkeypatch.setenv("CLOUD_URL", "https://example.org")
-    monkeypatch.setenv("DEVICE_KEY", "secret-cloud")
-    monkeypatch.setattr("sys.argv", ["relay", "--observe", "7"])
-    pauses = []
-    monkeypatch.setattr(relay.time, "sleep", pauses.append)
-    relay.main()
-    assert calls == [("GET", "http://192.168.1.8:8080/api/car/snapshot")] * 7
-    assert pauses == [5] * 6
-    out = capsys.readouterr().out
-    assert "车门 有效 5/7，变化 2 次" in out
-    assert "门锁 有效 2/7，变化 1 次" in out
-    assert "恢复 车门 开" in out and "油量 0%" in out
-    assert all(
-        secret not in out for secret in ("secret", "discard", "192.168", "133.5")
-    )
-
-
-@pytest.mark.parametrize("status", [200, 302, 401, 403])
-def test_observe_stop(status):
-    from backend.relay import observe
-    import httpx
-
-    calls = []
-
-    def car(req):
-        calls.append(req)
-        return httpx.Response(
-            status,
-            json=sample(0, speedKmh=2)["snapshot"],
-            headers={"Location": "https://example.org"},
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(car)) as local:
-        assert not observe(local, "http://192.168.1.8:8080", "secret", 3, 5)
-    assert len(calls) == 1
-
-
 @pytest.mark.parametrize("speed", [None, 12, -1])
 def test_invalid_parking(client, speed):
     data = sample(int(time.time()), speedKmh=speed)
@@ -369,10 +240,7 @@ def test_invalid_parking(client, speed):
     assert view["parking"] is None
 
 
-def test_relay_to_dashboard(client):
-    import httpx
-    from backend.relay import forward
-
+def test_java_snapshot_is_cleaned_by_api(client):
     # Fixture follows the Java response, including valid zeros and sentinel values.
     java = dict(
         ts=123,
@@ -392,17 +260,11 @@ def test_relay_to_dashboard(client):
         tires={"fl": 2.4, "fr": -1},
         forgetAlert="private",
     )
-    with httpx.Client(
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=java))
-    ) as local:
-        forward(
-            local,
-            client,
-            "http://192.168.1.8:8080",
-            "https://testserver",
-            "car-pin",
-            DEVICE,
-        )
+    assert client.post(
+        "/api/snapshots",
+        headers=AUTH,
+        json={"captured": int(time.time()), "snapshot": java},
+    ).is_success
     client.post("/api/session", json={"key": OWNER})
     view = client.get("/api/dashboard").json()
     data = view["history"][0]["data"]
@@ -416,7 +278,7 @@ def test_relay_to_dashboard(client):
         client.post(
             "/api/snapshots",
             headers=AUTH,
-            json={"captured": int(time.time()), "snapshot": java},
+            json={"captured": int(time.time()) + 1, "snapshot": java},
         ).status_code
         == 422
     )
@@ -473,51 +335,8 @@ def test_storage_readiness(client, monkeypatch):
     assert client.get("/api/ready").json() == {"ok": True}
 
 
-def test_unverified_lock_code_local_only(capsys):
-    import httpx
-    from backend.relay import collect, check_fields, forward, LocalSnapshot
-
-    raw = sample(0, lockCandidateCode=17)["snapshot"]
-
-    def remote(req):
-        assert b"lockCandidateCode" not in req.content
-        return httpx.Response(200, json={"ok": True})
-
-    with (
-        httpx.Client(
-            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=raw))
-        ) as local,
-        httpx.Client(transport=httpx.MockTransport(remote)) as cloud,
-    ):
-        snap = collect(local, "http://192.168.1.8:8080", "pin")
-        assert snap.clean()["locked"] is None
-        check_fields(snap)
-        assert "未标定，仅本地） 17" in capsys.readouterr().out
-        forward(
-            local,
-            cloud,
-            "http://192.168.1.8:8080",
-            "https://example.org",
-            "pin",
-            DEVICE,
-        )
-    for bad in (True, "17", -1, {}, 2**32):
-        assert (
-            LocalSnapshot.model_validate(
-                {**raw, "lockCandidateCode": bad}
-            ).lockCandidateCode
-            is None
-        )
-
-
-@pytest.mark.parametrize(
-    "status,reason",
-    [(403, "access"), (503, "response"), (200, "invalid"), (0, "connection")],
-)
-def test_failure_feedback(client, status, reason):
-    import httpx
-    from backend.relay import forward
-
+@pytest.mark.parametrize("reason", ["access", "response", "invalid", "connection"])
+def test_failure_feedback(client, reason):
     now = int(time.time())
     path = "/api/collection-failures"
     assert (
@@ -539,31 +358,11 @@ def test_failure_feedback(client, status, reason):
     assert client.post("/api/session", json={"key": OWNER}).is_success
     assert client.post("/api/snapshots", headers=AUTH, json=sample(now - 30)).is_success
 
-    def car(request):
-        if not status:
-            raise httpx.ConnectError("private")
-        return httpx.Response(
-            status,
-            json={
-                "dashValid": False,
-                "airOpeningsKnown": False,
-                "trunkKnown": False,
-                "note": "private",
-            },
-        )
-
-    with (
-        httpx.Client(transport=httpx.MockTransport(car)) as local,
-        pytest.raises((httpx.HTTPError, ValueError)),
-    ):
-        forward(
-            local,
-            client,
-            "http://192.168.1.8:8080",
-            "https://testserver",
-            "private",
-            DEVICE,
-        )
+    assert client.post(
+        path,
+        headers=AUTH,
+        json={"attempted": now, "reason": reason},
+    ).is_success
     result = client.get("/api/dashboard").json()
     failure = result["relay"]["failure"]
     assert failure["reason"] == reason and "private" not in str(failure)

@@ -15,8 +15,6 @@ from pathlib import Path
 import httpx
 import pytest
 
-from backend.relay import forward
-
 pytestmark = pytest.mark.skipif(
     os.environ.get("GARAGE_TEST_PG") != "1",
     reason="set GARAGE_TEST_PG=1 for local PostgreSQL + TLS",
@@ -185,21 +183,14 @@ def test_private_deployment():
                     == 409
                 )
                 assert c.get("/api/dashboard").json()["freshness"] == "stale"
-                with httpx.Client(
-                    transport=httpx.MockTransport(
-                        lambda _: httpx.Response(
-                            200, json={**snap, "windowsOpen": False}
-                        )
-                    )
-                ) as vehicle:
-                    forward(
-                        vehicle,
-                        c,
-                        "http://192.168.1.8:8080",
-                        origin,
-                        "test-only",
-                        device,
-                    )
+                assert c.post(
+                    "/api/snapshots",
+                    headers=auth,
+                    json={
+                        "captured": int(time.time()),
+                        "snapshot": {**snap, "windowsOpen": False},
+                    },
+                ).is_success
                 response = c.get("/api/dashboard")
                 assert response.headers["cache-control"] == "no-store"
                 assert response.json()["freshness"] == "recent"

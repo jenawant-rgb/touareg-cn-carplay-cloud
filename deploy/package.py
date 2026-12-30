@@ -14,7 +14,6 @@ files = [
     "apps/api/backend/main.py",
     "apps/api/backend/notifications.py",
     "apps/api/backend/observation.py",
-    "apps/api/backend/relay.py",
     "apps/web/package.json",
     "apps/web/package-lock.json",
     "apps/web/index.html",

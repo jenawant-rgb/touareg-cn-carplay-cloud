@@ -15,7 +15,7 @@
 3. 安装和卸载只增删自己的条目；在已装 HUD/仪表/Siri 的车辆上不得改动对方的文件、配置、槽位和升级状态。
 4. 旧模块迁移、恢复和来源说明只能放在显式标记的迁移/参考路径，不能进入默认运行路径或发布包。
 5. 旧产品许可证、作者署名、附加条款和来源说明必须保留；不能把“独立产品”实现成删除版权信息。
-6. 运行时、安装或打包改动后运行 `python3 tools/check_independence.py`。当前仅 `relay.py`、`import_snapshot.py`、`tools/shortcuts/` 被列为历史/非默认链路；新增默认运行代码不能命中旧模块、旧域名或旧端点。
+6. 运行时、安装或打包改动后运行 `python3 tools/check_independence.py`。`relay.py`、`import_snapshot.py`、`tools/shortcuts/` 已归档到 `docs/migration/legacy-tools/`；新增运行、构建或测试代码不能再次引入旧模块、旧域名或旧端点。
 
 ## 3. 车机开发门禁
 

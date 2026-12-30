@@ -46,10 +46,10 @@ tools/                  # 门禁、测试和迁移工具
 
 当前目录布局下的结果：
 
-- 后端：`76 passed, 2 skipped`（`apps/api` 使用忽略目录中的依赖环境运行）。
+- 后端：`66 passed, 2 skipped`（`apps/api` 使用忽略目录中的依赖环境运行；原依赖旧车机接口的 relay/快捷指令导入测试已随工具归档移除，服务端数据清洗仍由直接 API 测试覆盖）。
 - 前端：`11 passed`，`vite build` 成功。
 - 安装/配置/打包/工具测试：`32 passed, 4 subtests passed`。
-- 运行时独立性扫描：`python3 tools/check_independence.py` 通过（306 个运行文件）；旧 relay/快捷指令被明确列为非默认链路。
+- 运行时独立性扫描：`python3 tools/check_independence.py` 通过（306 个运行文件）；产品运行/构建/测试树中不再保留旧 relay 或快捷指令导入依赖。
 - 车机脚本：QNX Shell 门禁通过；`cloudtouareg-agent` 通过 ARMv7 ABI 检查并可在新布局中重新编译；`CloudTouaregSense` 通过 J9 门禁。
 - 升级核心主机单测 `tools/tests/test_updater.c`：通过（签名/错钥匙/篡改/旧模块拒绝、安装回滚与事务目录隔离）。
 

@@ -12,9 +12,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 SCAN = (
-    "apps/api/backend/main.py",
-    "apps/api/backend/notifications.py",
-    "apps/api/backend/observation.py",
+    "apps/api/backend",
     "apps/web",
     "edge/cloudagent",
     "edge/cloudsense/src",
@@ -33,11 +31,7 @@ FORBIDDEN = (
     "cloudsense_probe", "probe.conf", "mytouareg.ishere.cn", "127.0.0.1:6001",
     "VoiceClimate", "local_host", "local_port", "/tmp/dash.state", ".ota_pending",
 )
-LEGACY_ONLY = (
-    "apps/api/backend/relay.py",
-    "apps/api/backend/import_snapshot.py",
-    "tools/shortcuts/",
-)
+LEGACY_ONLY = ()
 
 
 def iter_files(entry):
@@ -82,9 +76,10 @@ def main():
             print("  -", hit)
         return 1
     print(f"INDEPENDENCE CHECK PASSED ({checked} runtime files checked)")
-    print("Legacy-only paths not in the default runtime chain:")
-    for item in LEGACY_ONLY:
-        print("  -", item)
+    if LEGACY_ONLY:
+        print("Legacy-only paths not in the default runtime chain:")
+        for item in LEGACY_ONLY:
+            print("  -", item)
     return 0
 
 

@@ -73,6 +73,7 @@
 - 新增 [`edge/installer/build_usb.py`](edge/installer/build_usb.py)：只组装 `edge/packages/base`、`VW_CT`、`VW_CTS`，生成云端配置并附带许可证，不再调用旧配置器或打包 VoiceClimate。
 - Docker 在本机可用后，`cloudtouareg-agent` 已从新源码重编并通过 ABI 检查；不再只能使用迁入的旧二进制。
 - 升级核心改为只允许 `cloudtouareg-agent` 与 `CloudTouaregSense.jar`；删除旧 HUD/Siri 成对检查、弹窗特例、退役开关清理、`ota_plan.h` 旧本地控制台规划器和免签调试开关；事务状态/版本改为 `cloudtouareg/.update` 与 `cloudtouareg/ota_version`，旧官方密钥已移除并换成两个未启用的自有密钥槽。新增 `test_updater.c` 覆盖旧模块拒绝、签名/错钥匙/篡改拒绝、安装/回滚和状态隔离。
+- 手工 relay、iPhone 快照导入器和快捷指令生成器移到 [`docs/migration/legacy-tools/`](docs/migration/legacy-tools/)，不再进入后端包、构建输入或测试；相关测试删除，仍覆盖服务端语义的测试改为直接调用现有 API。
 
 仍待完成：
 
@@ -95,14 +96,14 @@
 
 | 检查 | 结果 |
 | --- | --- |
-| `cd apps/api && .venv/bin/python -m pytest -q tests` | **76 passed, 2 skipped** |
+| `cd apps/api && .venv/bin/python -m pytest -q tests` | **66 passed, 2 skipped** |
 | `cd apps/web && npm test && npm run build` | **11 passed**，构建成功 |
 | `python3 -m pytest -q edge/installer/tests tools/tests/test_cloudagent_install.py tools/tests/test_cloudsense_install.py tools/cloud-check/test_check.py` | **32 passed, 4 subtests passed** |
 | `python3 tools/tests/test_snapshot_check.py` | 通过 |
 | `JDK8=... edge/cloudsense/build.sh` + J9 门禁 | 通过，`pkg=cloudtouareg.sense` |
 | `python3 edge/cloudagent/build.py` + ABI 门禁 | 从新源码编译并通过 |
 | `python3 tools/check_qnx_sh.py edge/packages/VW_CT edge/packages/VW_CTS` | 通过 |
-| `python3 tools/check_independence.py` | 通过（306 个运行文件；旧 relay/快捷指令在检查输出中单独列出） |
+| `python3 tools/check_independence.py` | 通过（306 个运行文件，无遗留例外） |
 | `cc -std=c99 -Wall -Wextra -Werror -I. tools/tests/test_updater.c` | 通过（签名、旧模块拒绝、安装、回滚、独立状态目录） |
 | 新代理二进制字符串检查 | 未命中 `cloudprobe`/`VoiceClimate`/`mytouareg`/`6001`/`cloudsense`/`probe.conf` 等旧标识 |
 
