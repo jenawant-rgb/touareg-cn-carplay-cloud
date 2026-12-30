@@ -176,7 +176,14 @@ def test_demo(tmp_path):
         assert c.post("/api/demo/window").is_success
         assert c.get("/api/dashboard").json()["history"][0]["data"]["windowsOpen"]
         assert c.post("/api/demo/reset").is_success
-        assert len(c.get("/api/dashboard").json()["trips"]) == 4
+        demo = c.get("/api/dashboard").json()
+        assert len(demo["trips"]) == 4
+        assert demo["history"][0]["data"]["doors"] == {
+            "driver": False,
+            "coDriver": False,
+            "rearDriver": False,
+            "rearCoDriver": False,
+        }
 
 
 def test_production_read_only(client):

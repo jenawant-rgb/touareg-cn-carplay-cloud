@@ -886,6 +886,12 @@ def sample(scenario, captured, odo=58632.4):
             fuelPct=62,
             rangeKm=586,
             doorsOpen=False,
+            doors=dict(
+                driver=False,
+                coDriver=False,
+                rearDriver=False,
+                rearCoDriver=False,
+            ),
             windowsOpen=scenario == "window",
             roofOpen=False,
             trunkOpen=False,
