@@ -5,6 +5,7 @@
 - [QNX 6.6 开发基线](architecture/qnx-debug-baseline.md)
 - [独立构建与测试验证](architecture/verification.md)
 - [SaaS 身份、隔离与上线硬化](architecture/saas.md)
+- [车端领取、TLS 与云端 OTA 执行链](architecture/edge-updates.md)
 - [关键决策：目录与独立命名](adr/0001-product-layout-and-identity.md)
 - [关键决策：多租户身份、设备凭证与车辆作用域](adr/0002-multi-tenant-identity.md)
 - [迁移记录](../MIGRATION.md)

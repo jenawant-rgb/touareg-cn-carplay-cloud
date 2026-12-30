@@ -30,6 +30,10 @@ typedef struct {
 
 #define OTA_PUBKEY_SLOT_COUNT 2
 
+#ifdef CLOUDTOUAREG_OTA_PUBKEY_HEADER
+/* Release builds pass the path of a generated, private-key-free header. */
+#include CLOUDTOUAREG_OTA_PUBKEY_HEADER
+#else
 OTA_MAYBE_UNUSED static const ota_pubkey_slot_t OTA_TRUSTED_PUBKEYS[OTA_PUBKEY_SLOT_COUNT] = {
     {
         1u, 0,
@@ -40,5 +44,6 @@ OTA_MAYBE_UNUSED static const ota_pubkey_slot_t OTA_TRUSTED_PUBKEYS[OTA_PUBKEY_S
         { 0 } /* optional cold-rotation slot; stays inactive until provisioned */
     }
 };
+#endif
 
 #endif /* CLOUDTOUAREG_OTA_PUBKEY_H */

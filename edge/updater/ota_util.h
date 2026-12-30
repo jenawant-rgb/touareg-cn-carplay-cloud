@@ -1028,7 +1028,7 @@ OTA_MAYBE_UNUSED static int ota_apply_tar(const char *app_root, const char *tar_
                                    OTA_TRUSTED_PUBKEYS, OTA_PUBKEY_SLOT_COUNT, msg, msz);
 }
 
-static int ota_rollback_backup(const char *app_root, char *msg, size_t msz) {
+OTA_MAYBE_UNUSED static int ota_rollback_backup(const char *app_root, char *msg, size_t msz) {
     if (ota_pending(app_root)) {
         if (ota_recover(app_root)) {
             snprintf(msg,msz,"上次操作恢复失败，保留现场。请勿重启，检查存储和备份");

@@ -2120,3 +2120,27 @@ dialog.historydialog .dialog-body > small { display: block; margin-bottom: 10px;
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+.ota-settings > small { color: var(--muted); line-height: 1.55; }
+.ota-form { display: grid; gap: 10px; margin-top: 14px; }
+.ota-form label { margin-top: 0; }
+.ota-form select,
+.ota-form input {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid #c9dada;
+  border-radius: 12px;
+  background: #fff;
+  color: #142d35;
+  font-size: 15px;
+}
+.ota-form .primary { margin-top: 2px; }
+.ota-commands { margin-top: 14px; }
+.ota-command {
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.ota-command b { display: block; font-size: 14px; }
+.ota-command small { color: var(--muted); font-size: 12px; line-height: 1.5; }

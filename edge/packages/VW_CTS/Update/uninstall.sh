@@ -88,6 +88,7 @@ if [ -w "$B" ] || mount -uw /mnt/app; then
     echo "ERROR: uninstall registry change failed"; rm -f "$B.ctnew" "$BPNEW"; exit 1
   }
   rm -f "$J" "$J.ctnew" "$J.ctprev" 2>/dev/null || true
+  rm -f "$JD/CloudTouaregSense.version" "$JD/CloudTouaregSense.version.ctnew" 2>/dev/null || true
   rm -f /tmp/cloudtouareg_snapshot.json /tmp/cloudtouareg_probe.json 2>/dev/null || true
   sync
   rm -f "$BPNEW"

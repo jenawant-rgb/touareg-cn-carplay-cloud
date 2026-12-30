@@ -6,18 +6,22 @@ from pathlib import Path
 import shutil
 import sys
 
-from cloudagent_configure import render_config, write_config
+from cloudagent_configure import CA_FILE, DEFAULT_DEVICE_NAME, render_config, write_config
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ROOT / "edge" / "packages"
 
 
-def build_usb(out_dir, url, device_token, interval=5, connect_host=""):
+def build_usb(out_dir, url, device_token=None, interval=5, connect_host="",
+              claim_code=None, device_name=DEFAULT_DEVICE_NAME, ca_file=CA_FILE):
     out = Path(out_dir).resolve()
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"output directory is not empty: {out}")
     # Validate URL/token/interval before creating the output or copying files.
-    render_config(url, device_token, interval, connect_host=connect_host)
+    render_config(
+        url, device_token, interval, connect_host=connect_host,
+        claim_code=claim_code, device_name=device_name, ca_file=ca_file,
+    )
     out.mkdir(parents=True, exist_ok=True)
 
     base = PACKAGES / "base"
@@ -46,7 +50,8 @@ def build_usb(out_dir, url, device_token, interval=5, connect_host=""):
         raise ValueError("agent binary or collector JAR missing from product packages")
     write_config(
         out / "Mods" / "VW_CT", url, device_token, interval,
-        connect_host=connect_host,
+        connect_host=connect_host, claim_code=claim_code,
+        device_name=device_name, ca_file=ca_file,
     )
 
     licenses = out / "Licenses"
@@ -68,13 +73,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, help="new/empty output directory")
     parser.add_argument("--url", required=True, help="HTTPS cloud origin")
-    parser.add_argument("--device-token", required=True)
+    auth = parser.add_mutually_exclusive_group(required=True)
+    auth.add_argument("--device-token")
+    auth.add_argument("--claim-code")
+    parser.add_argument("--device-name", default=DEFAULT_DEVICE_NAME)
+    parser.add_argument("--ca-file", default=CA_FILE)
     parser.add_argument("--interval", type=int, default=5)
     parser.add_argument("--connect-host", default="")
     args = parser.parse_args(argv)
     try:
-        out = build_usb(args.out, args.url, args.device_token, args.interval,
-                        args.connect_host)
+        out = build_usb(
+            args.out, args.url, args.device_token, args.interval,
+            args.connect_host, claim_code=args.claim_code,
+            device_name=args.device_name, ca_file=args.ca_file,
+        )
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

@@ -2463,6 +2463,13 @@ function VehicleAccessSettings({ me, onChanged }) {
                           ? "最后上报 " + date(device.lastSeenAt)
                           : "已领取，等待首次上报"}
                     </small>
+                    {device.components &&
+                      Object.entries(device.components).map(([name, version]) => (
+                        <small key={name}>
+                          {name === "cloudtouareg-agent" ? "上传代理" : "采集器"} v
+                          {version}
+                        </small>
+                      ))}
                   </span>
                   {!device.revokedAt && (
                     <button
@@ -2512,6 +2519,194 @@ function VehicleAccessSettings({ me, onChanged }) {
         </button>
       </div>
       {message && <small role="status">{message}</small>}
+    </div>
+  );
+}
+
+const otaStatusLabels = {
+  pending: "等待车机领取",
+  delivered: "车机已领取",
+  applied: "已安装",
+  rejected: "已拒绝",
+  failed: "安装失败",
+  expired: "已过期",
+};
+
+function OtaSettings({ me }) {
+  const current =
+    me?.vehicles?.find((vehicle) => vehicle.current) || me?.vehicles?.[0];
+  const owner = current?.role === "owner";
+  const [devices, setDevices] = useState([]);
+  const [releases, setReleases] = useState([]);
+  const [commands, setCommands] = useState([]);
+  const [component, setComponent] = useState("cloudtouareg-agent");
+  const [deviceId, setDeviceId] = useState("");
+  const [version, setVersion] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const vehicleId = current?.id;
+  const available = releases.filter((item) => item.component === component);
+
+  async function refresh() {
+    if (!vehicleId) return;
+    try {
+      const [nextDevices, nextReleases, nextCommands] = await Promise.all([
+        api(`v1/vehicles/${vehicleId}/devices`),
+        api("v1/ota/releases"),
+        api(`v1/vehicles/${vehicleId}/ota/commands`),
+      ]);
+      const active = (nextDevices.devices || []).filter((device) => !device.revokedAt);
+      setDevices(active);
+      setReleases(nextReleases.releases || []);
+      setCommands(nextCommands.commands || []);
+      if (!active.some((device) => device.id === deviceId)) {
+        setDeviceId(active[0]?.id || "");
+      }
+      const versions = (nextReleases.releases || []).filter(
+        (item) => item.component === component,
+      );
+      if (!versions.some((item) => item.version === version)) {
+        setVersion(versions[0]?.version || "");
+      }
+    } catch {
+      setMessage("无法读取更新状态，请稍后重试。");
+    }
+  }
+
+  useEffect(() => {
+    setMessage("");
+    refresh();
+  }, [vehicleId, component]);
+
+  async function issue(event) {
+    event.preventDefault();
+    if (busy || !owner || !deviceId || !version || !password) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      await api(`v1/vehicles/${vehicleId}/ota/commands`, "POST", {
+        password,
+        deviceId,
+        component,
+        version,
+        ttlSeconds: 600,
+        idempotencyKey:
+          globalThis.crypto?.randomUUID?.() ||
+          `web-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+      });
+      setPassword("");
+      setMessage("更新指令已创建。车机会在下次上报时领取；只有驻车且版本匹配才会安装。");
+      await refresh();
+    } catch (error) {
+      setMessage(
+        error.message === "400"
+          ? "密码确认失败，指令未创建。"
+          : error.message === "409"
+            ? "车辆已有进行中的指令，或目标是已安装/更旧的版本。"
+            : "创建更新指令失败，请稍后重试。",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!current) return null;
+  return (
+    <div className="password-form ota-settings">
+      <h3>
+        <Package size={18} aria-hidden="true" />
+        车机更新
+      </h3>
+      <small>
+        只更新本系统自己的上传代理和采集器。安装包必须由车端使用内置公钥验签；
+        云端不会直接写车机，车机掉线或指令过期时不会补做。
+      </small>
+      {owner ? (
+        <form className="ota-form" onSubmit={issue}>
+          <label>
+            设备
+            <select
+              value={deviceId}
+              onChange={(event) => setDeviceId(event.target.value)}
+              required
+            >
+              <option value="">选择已领取设备</option>
+              {devices.map((device) => (
+                <option key={device.id} value={device.id}>
+                  {device.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            组件
+            <select
+              value={component}
+              onChange={(event) => setComponent(event.target.value)}
+            >
+              <option value="cloudtouareg-agent">上传代理</option>
+              <option value="CloudTouaregSense.jar">采集器</option>
+            </select>
+          </label>
+          <label>
+            目标版本
+            <select
+              value={version}
+              onChange={(event) => setVersion(event.target.value)}
+              required
+            >
+              <option value="">选择已发布版本</option>
+              {available.map((item) => (
+                <option key={item.id} value={item.version}>
+                  {item.version}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            登录密码确认
+            <input
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              autoComplete="current-password"
+              placeholder="提交更新需要再次确认密码"
+              required
+            />
+          </label>
+          <button
+            className="primary"
+            type="submit"
+            disabled={busy || !deviceId || !version}
+          >
+            {busy ? "创建中…" : "创建更新指令（10 分钟有效）"}
+          </button>
+        </form>
+      ) : (
+        <small>只读成员可以查看更新状态，但不能发起更新。</small>
+      )}
+      {message && <small role="status">{message}</small>}
+      <div className="ota-commands">
+        {commands.length === 0 ? (
+          <small>还没有更新指令。</small>
+        ) : (
+          commands.map((command) => (
+            <div className="ota-command" key={command.id}>
+              <span>
+                <b>
+                  {command.component === "cloudtouareg-agent" ? "上传代理" : "采集器"}{" "}
+                  → {command.version}
+                </b>
+                <small>
+                  {date(command.createdAt)} · {otaStatusLabels[command.status] || command.status}
+                  {command.reason ? " · " + command.reason : ""}
+                </small>
+              </span>
+            </div>
+          ))
+        )}
+      </div>
     </div>
   );
 }
@@ -2846,6 +3041,9 @@ function App() {
                 <>
                   <section className="settings-card">
                     <VehicleAccessSettings me={me} onChanged={refreshIdentity} />
+                  </section>
+                  <section className="settings-card">
+                    <OtaSettings me={me} />
                   </section>
                   <section className="settings-card">
                     <TankCapacityForm value={state.fuel?.tankCapacityL} reload={reload} />

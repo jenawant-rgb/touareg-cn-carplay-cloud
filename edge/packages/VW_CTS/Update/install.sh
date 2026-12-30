@@ -7,6 +7,7 @@ B=${CT_BUNDLE_REG:-/mnt/app/eso/hmi/lsd/config/bundles.properties}
 JD=${CT_JAR_DIR:-/mnt/app/eso/hmi/lsd/jars}
 JAR=CloudTouaregSense.jar
 J="$JD/$JAR"
+VERSION_FILE="$JD/CloudTouaregSense.version"
 BNAME=CloudTouaregSense
 BACT=cloudtouareg.sense.Activator
 BCMT="# CloudTouaregSense: independent read-only DSI collector"
@@ -17,6 +18,7 @@ SLOT_MAX=119
 echo "=== CloudTouaregSense install ($RELEASE_VERSION) ==="
 [ -n "$MOD_PATH" ] || { echo "ERROR: MOD_PATH is not set"; exit 1; }
 [ -s "$MOD_PATH/$JAR" ] || { echo "ERROR: $JAR missing"; exit 1; }
+[ -s "$MOD_PATH/collector.version" ] || { echo "ERROR: collector.version missing"; exit 1; }
 [ -f "$B" ] || { echo "ERROR: bundles.properties missing"; exit 1; }
 
 if [ "$(grep -c '^Bundle\.Startup\.Lateload[ 	]*=' "$B")" != "1" ]; then
@@ -131,10 +133,14 @@ if [ "$LATE_OK" != "1" ]; then echo "ERROR: Lateload check failed"; rm -f "$BPNE
 if [ -w "$B" ] || mount -uw /mnt/app; then
   mkdir -p "$JD" || { echo "ERROR: cannot create jars dir"; rm -f "$BPNEW"; exit 1; }
   cp -f "$MOD_PATH/$JAR" "$J.ctnew" && chmod 644 "$J.ctnew" && \
-    mv -f "$J.ctnew" "$J" && cp -f "$BPNEW" "$B.ctnew" && chmod 644 "$B.ctnew" && \
+    mv -f "$J.ctnew" "$J" && \
+    cp -f "$MOD_PATH/collector.version" "$VERSION_FILE.ctnew" && \
+    chmod 644 "$VERSION_FILE.ctnew" && \
+    mv -f "$VERSION_FILE.ctnew" "$VERSION_FILE" && \
+    cp -f "$BPNEW" "$B.ctnew" && chmod 644 "$B.ctnew" && \
     mv -f "$B.ctnew" "$B" || {
       echo "ERROR: CloudTouaregSense install failed"
-      rm -f "$J.ctnew" "$B.ctnew" "$BPNEW"
+      rm -f "$J.ctnew" "$B.ctnew" "$BPNEW" "$VERSION_FILE.ctnew"
       exit 1
     }
   sync

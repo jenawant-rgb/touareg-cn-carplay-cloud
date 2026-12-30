@@ -15,6 +15,11 @@ DEFAULT_INTERVAL = 5
 DEFAULT_RUN_UID = 1065
 DEFAULT_BIND_INTERFACE = "ecm1"
 SNAPSHOT_PATH = "/tmp/cloudtouareg_snapshot.json"
+TOKEN_FILE = "/mnt/app/eso/bin/apps/cloudtouareg/device.token"
+CA_FILE = "/mnt/app/eso/bin/apps/cloudtouareg/ca-bundle.pem"
+AGENT_VERSION_FILE = "/mnt/app/eso/bin/apps/cloudtouareg/agent.version"
+COLLECTOR_VERSION_FILE = "/mnt/app/eso/hmi/lsd/jars/CloudTouaregSense.version"
+DEFAULT_DEVICE_NAME = "CloudTouareg car agent"
 
 
 def is_ipv4(value):
@@ -68,6 +73,33 @@ def validate_device_token(raw):
     return token
 
 
+def validate_claim_code(raw):
+    code = (raw or "").strip()
+    if not 16 <= len(code) <= 256:
+        raise ValueError("claim code must be 16-256 characters")
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in code):
+        raise ValueError("claim code must contain only visible ASCII characters")
+    return code
+
+
+def validate_device_name(raw):
+    name = (raw or "").strip()
+    if not 1 <= len(name) <= 120:
+        raise ValueError("device name must be 1-120 characters")
+    if any(ord(ch) < 32 or ch in "\r\n" for ch in name):
+        raise ValueError("device name must not contain control characters")
+    return name
+
+
+def validate_config_path(raw):
+    value = (raw or "").strip()
+    if not value.startswith("/") or len(value) > 200:
+        raise ValueError("configuration file path must be absolute and short")
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in value):
+        raise ValueError("configuration file path must be visible ASCII")
+    return value
+
+
 def validate_interval(raw):
     try:
         value = int(raw)
@@ -78,21 +110,35 @@ def validate_interval(raw):
     return value
 
 
-def render_config(url, token, interval=DEFAULT_INTERVAL, run_uid=DEFAULT_RUN_UID,
-                  bind_interface=DEFAULT_BIND_INTERFACE, connect_host=""):
+def render_config(url, token=None, interval=DEFAULT_INTERVAL,
+                  run_uid=DEFAULT_RUN_UID, bind_interface=DEFAULT_BIND_INTERFACE,
+                  connect_host="", claim_code=None, device_name=DEFAULT_DEVICE_NAME,
+                  ca_file=CA_FILE):
     host, port = normalize_origin(url)
-    token = validate_device_token(token)
+    if bool(token) == bool(claim_code):
+        raise ValueError("provide exactly one of device token or claim code")
+    if token:
+        token = validate_device_token(token)
+    else:
+        claim_code = validate_claim_code(claim_code)
+    device_name = validate_device_name(device_name)
+    ca_file = validate_config_path(ca_file)
     interval = validate_interval(interval)
     if connect_host and not is_ipv4(connect_host):
         raise ValueError("connect host must be an IPv4 address")
     lines = [
         "# CloudTouareg agent endpoint configuration (generated; keep mode 600).",
-        "# Contains a device token: do not copy into issues, logs or a public drive.",
+        "# Contains a one-time claim code or device token: keep it private.",
         f"cloud_host={host}",
         f"cloud_port={port}",
         "use_tls=1",
+        f"tls_ca_file={ca_file}",
         f"run_uid={run_uid}",
-        f"token={token}",
+        (f"token={token}" if token else f"claim_code={claim_code}"),
+        f"token_file={TOKEN_FILE}",
+        f"device_name={device_name}",
+        f"agent_version_file={AGENT_VERSION_FILE}",
+        f"collector_version_file={COLLECTOR_VERSION_FILE}",
         f"interval={interval}",
         f"local_snapshot_file={SNAPSHOT_PATH}",
         f"bind_interface={bind_interface}",
@@ -102,14 +148,18 @@ def render_config(url, token, interval=DEFAULT_INTERVAL, run_uid=DEFAULT_RUN_UID
     return "\n".join(lines) + "\n"
 
 
-def write_config(module_dir, url, token, interval=DEFAULT_INTERVAL,
+def write_config(module_dir, url, token=None, interval=DEFAULT_INTERVAL,
                  run_uid=DEFAULT_RUN_UID, bind_interface=DEFAULT_BIND_INTERFACE,
-                 connect_host=""):
+                 connect_host="", claim_code=None, device_name=DEFAULT_DEVICE_NAME,
+                 ca_file=CA_FILE):
     module = Path(module_dir).resolve()
     update = module / "Update"
     if not update.is_dir():
         raise ValueError(f"agent module Update directory not found: {update}")
-    body = render_config(url, token, interval, run_uid, bind_interface, connect_host)
+    body = render_config(
+        url, token, interval, run_uid, bind_interface, connect_host,
+        claim_code=claim_code, device_name=device_name, ca_file=ca_file,
+    )
     target = update / "agent.conf"
     target.write_text(body, encoding="utf-8")
     target.chmod(0o600)
@@ -121,15 +171,24 @@ def main(argv=None):
     parser.add_argument("--module-dir", required=True,
                         help="VW_CT module directory containing Update/")
     parser.add_argument("--url", required=True, help="HTTPS cloud origin")
-    parser.add_argument("--device-token", required=True,
-                        help="per-device upload token (not printed)")
+    auth = parser.add_mutually_exclusive_group(required=True)
+    auth.add_argument("--device-token",
+                      help="existing per-device upload token (not printed)")
+    auth.add_argument("--claim-code",
+                      help="one-time enrollment code exchanged by the agent (not printed)")
+    parser.add_argument("--device-name", default=DEFAULT_DEVICE_NAME)
+    parser.add_argument("--ca-file", default=CA_FILE)
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
     parser.add_argument("--connect-host", default="",
                         help="optional IPv4 address to pin the TCP connect")
     args = parser.parse_args(argv)
     try:
-        target = write_config(args.module_dir, args.url, args.device_token,
-                              args.interval, connect_host=args.connect_host)
+        target = write_config(
+            args.module_dir, args.url, args.device_token,
+            args.interval, connect_host=args.connect_host,
+            claim_code=args.claim_code, device_name=args.device_name,
+            ca_file=args.ca_file,
+        )
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

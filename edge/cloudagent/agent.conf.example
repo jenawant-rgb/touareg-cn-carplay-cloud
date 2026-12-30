@@ -4,8 +4,16 @@
 cloud_host=cloud.example.com
 cloud_port=443
 use_tls=1
+tls_ca_file=/mnt/app/eso/bin/apps/cloudtouareg/ca-bundle.pem
 run_uid=1065
-token=REPLACE_WITH_DEVICE_TOKEN
+# Provide exactly one of:
+#   claim_code=<one-time owner-issued enrollment code>  # preferred bootstrap
+#   token=<existing per-device upload token>
+claim_code=REPLACE_WITH_ONE_TIME_CLAIM_CODE
+token_file=/mnt/app/eso/bin/apps/cloudtouareg/device.token
+device_name=CloudTouareg car agent
+agent_version_file=/mnt/app/eso/bin/apps/cloudtouareg/agent.version
+collector_version_file=/mnt/app/eso/hmi/lsd/jars/CloudTouaregSense.version
 interval=5
 local_snapshot_file=/tmp/cloudtouareg_snapshot.json
 bind_interface=ecm1

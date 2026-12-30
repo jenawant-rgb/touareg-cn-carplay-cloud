@@ -23,17 +23,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "ota_util.h"
 
 #ifdef CLOUDPROBE_TLS
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/ssl.h"
+#include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
 #endif
 
@@ -41,6 +46,14 @@
 #define REQUEST_CAP 524288
 #define RESPONSE_CAP 524288
 #define DETAIL_CAP 40
+#ifndef CLOUDPROBE_AGENT_VERSION
+#define CLOUDPROBE_AGENT_VERSION "0.1.0"
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define CLOUDPROBE_MAYBE_UNUSED __attribute__((unused))
+#else
+#define CLOUDPROBE_MAYBE_UNUSED
+#endif
 
 struct config {
     char cloud_host[128];
@@ -52,15 +65,25 @@ struct config {
     int run_uid;
     char bind_source[64];
     char bind_interface[32];
-    char local_snapshot_file[128];
-    char spool_dir[160];
+    char local_snapshot_file[256];
+    char spool_dir[320];
     int spool_dir_explicit;
+    char claim_code[256];
+    char token_file[256];
+    char device_name[128];
+    char tls_ca_file[256];
+    char agent_version_file[256];
+    char collector_version_file[256];
+    char app_root[256];
 };
+
+static int ota_parking_ok(const struct config *c, char *reason, size_t rcap);
 
 static char request_buf[REQUEST_CAP];
 static char response_buf[RESPONSE_CAP];
 static char wrapped_buf[RESPONSE_CAP];
 static char snapshot_buf[SNAPSHOT_CAP];
+static char ota_snapshot_buf[SNAPSHOT_CAP];
 static int net_fail_stage;
 static int net_fail_errno;
 static char connect_bind_source[64];
@@ -116,6 +139,16 @@ static int load_config(const char *path, struct config *c) {
     c->use_tls = 1;
     c->run_uid = 65534;
     snprintf(c->spool_dir, sizeof(c->spool_dir), "/tmp");
+    snprintf(c->token_file, sizeof(c->token_file),
+             "/mnt/app/eso/bin/apps/cloudtouareg/device.token");
+    snprintf(c->device_name, sizeof(c->device_name), "CloudTouareg car agent");
+    snprintf(c->tls_ca_file, sizeof(c->tls_ca_file),
+             "/mnt/app/eso/bin/apps/cloudtouareg/ca-bundle.pem");
+    snprintf(c->agent_version_file, sizeof(c->agent_version_file),
+             "/mnt/app/eso/bin/apps/cloudtouareg/agent.version");
+    snprintf(c->collector_version_file, sizeof(c->collector_version_file),
+             "/mnt/app/eso/hmi/lsd/jars/CloudTouaregSense.version");
+    snprintf(c->app_root, sizeof(c->app_root), "/mnt/app");
 
     f = fopen(path, "r");
     if (!f) return 0;
@@ -163,6 +196,20 @@ static int load_config(const char *path, struct config *c) {
         } else if (!strcmp(key, "spool_dir")) {
             snprintf(c->spool_dir, sizeof(c->spool_dir), "%s", value);
             c->spool_dir_explicit = 1;
+        } else if (!strcmp(key, "claim_code")) {
+            snprintf(c->claim_code, sizeof(c->claim_code), "%s", value);
+        } else if (!strcmp(key, "token_file")) {
+            snprintf(c->token_file, sizeof(c->token_file), "%s", value);
+        } else if (!strcmp(key, "device_name")) {
+            snprintf(c->device_name, sizeof(c->device_name), "%s", value);
+        } else if (!strcmp(key, "tls_ca_file")) {
+            snprintf(c->tls_ca_file, sizeof(c->tls_ca_file), "%s", value);
+        } else if (!strcmp(key, "agent_version_file")) {
+            snprintf(c->agent_version_file, sizeof(c->agent_version_file), "%s", value);
+        } else if (!strcmp(key, "collector_version_file")) {
+            snprintf(c->collector_version_file, sizeof(c->collector_version_file), "%s", value);
+        } else if (!strcmp(key, "app_root")) {
+            snprintf(c->app_root, sizeof(c->app_root), "%s", value);
         }
     }
     fclose(f);
@@ -170,7 +217,120 @@ static int load_config(const char *path, struct config *c) {
         snprintf(c->cloud_connect_host, sizeof(c->cloud_connect_host), "%s",
                  c->cloud_host);
     }
-    return *c->cloud_host && *c->token && *c->local_snapshot_file;
+    return *c->cloud_host && *c->local_snapshot_file && c->use_tls == 1
+        && *c->tls_ca_file && (*c->token || *c->claim_code);
+}
+
+static int read_secret_file(const char *path, char *out, size_t cap) {
+    FILE *f;
+    char line[512];
+    char *end;
+    if (!path || !*path || cap < 2) return 0;
+    f = fopen(path, "r");
+    if (!f) return 0;
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    end = line + strlen(line);
+    while (end > line && (end[-1] == '\n' || end[-1] == '\r')) end--;
+    *end = '\0';
+    if (strlen(line) < 32 || strlen(line) >= cap) return 0;
+    snprintf(out, cap, "%s", line);
+    return 1;
+}
+
+CLOUDPROBE_MAYBE_UNUSED static int read_version_file(const char *path, char *out, size_t cap) {
+    FILE *f;
+    char line[128];
+    char *end;
+    if (!path || !*path || cap < 2) return 0;
+    f = fopen(path, "r");
+    if (!f) return 0;
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    end = line + strlen(line);
+    while (end > line && (end[-1] == '\n' || end[-1] == '\r')) end--;
+    *end = '\0';
+    if (!*line || strlen(line) >= cap) return 0;
+    snprintf(out, cap, "%s", line);
+    return 1;
+}
+
+static int write_secret_file(const char *path, const char *value) {
+    int fd;
+    char tmp[320];
+    size_t len = strlen(value);
+    if (!path || !*path || !value || len < 32) return 0;
+    if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp)) return 0;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 0;
+    if (write(fd, value, len) != (ssize_t)len || write(fd, "\n", 1) != 1
+            || fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp);
+        return 0;
+    }
+    if (close(fd) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+static int write_text_file_atomic(const char *path, const char *value, mode_t mode) {
+    int fd;
+    char tmp[320];
+    size_t len = strlen(value);
+    if (!path || !*path) return 0;
+    if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp)) return 0;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0) return 0;
+    if (write(fd, value, len) != (ssize_t)len || fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp);
+        return 0;
+    }
+    if (close(fd) != 0 || chmod(tmp, mode) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+static int write_all_fd(int fd, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int read_line_fd(int fd, char *out, size_t cap) {
+    size_t used = 0;
+    while (used + 1 < cap) {
+        char ch;
+        ssize_t n = read(fd, &ch, 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        if (ch == '\n') break;
+        out[used++] = ch;
+    }
+    out[used] = '\0';
+    return used > 0 ? 1 : 0;
 }
 
 static int resolve_ipv4(const char *host, int port, struct sockaddr_in *sa) {
@@ -285,7 +445,7 @@ static int connect_timeout(const struct sockaddr_in *sa, int seconds) {
     return fd;
 }
 
-static int send_all(int fd, const char *data, size_t len) {
+CLOUDPROBE_MAYBE_UNUSED static int send_all(int fd, const char *data, size_t len) {
     while (len > 0) {
         ssize_t n = send(fd, data, len, 0);
         if (n < 0 && errno == EINTR) continue;
@@ -294,99 +454,6 @@ static int send_all(int fd, const char *data, size_t len) {
         len -= (size_t)n;
     }
     return 0;
-}
-
-/*
- * Bounded HTTP request/response. Return 0 when a complete body was read.
- * status is always filled when the first response line was parsed.
- */
-static int http_exchange(const char *connect_host, const char *host_header,
-                         int port, const char *method,
-                         const char *path, const char *token, const char *body,
-                         char *response, size_t cap, int *status) {
-    struct sockaddr_in sa;
-    int fd, rc = -1;
-    size_t used = 0;
-    int len;
-    char *head;
-    int recv_errno = 0;
-
-    *status = 0;
-    net_fail_stage = 0;
-    net_fail_errno = 0;
-    if (!resolve_ipv4(connect_host, port, &sa)) {
-        net_fail_stage = 1;
-        net_fail_errno = errno;
-        return -1;
-    }
-    fd = connect_timeout(&sa, 5);
-    if (fd < 0) {
-        net_fail_stage = 2;
-        net_fail_errno = errno;
-        return -1;
-    }
-
-    if (!strcmp(method, "GET")) {
-        len = snprintf(
-            request_buf, sizeof(request_buf),
-            "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host_header
-        );
-    } else {
-        len = snprintf(
-            request_buf, sizeof(request_buf),
-            "POST %s HTTP/1.1\r\nHost: %s\r\n%s%s%s"
-            "Content-Type: application/json\r\nContent-Length: %lu\r\n"
-            "Connection: close\r\n\r\n%s",
-            path, host_header,
-            token ? "Authorization: Bearer " : "",
-            token ? token : "",
-            token ? "\r\n" : "",
-            (unsigned long)strlen(body ? body : ""),
-            body ? body : ""
-        );
-    }
-    if (len < 0 || (size_t)len >= sizeof(request_buf)) {
-        net_fail_stage = 3;
-        goto done;
-    }
-    if (send_all(fd, request_buf, (size_t)len) < 0) {
-        net_fail_stage = 4;
-        net_fail_errno = errno;
-        goto done;
-    }
-
-    for (;;) {
-        ssize_t n = recv(fd, response + used, cap - 1 - used, 0);
-        if (n > 0) {
-            used += (size_t)n;
-            if (used >= cap - 1) break;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) recv_errno = errno;
-        break;
-    }
-    response[used] = '\0';
-    if (used == 0) {
-        net_fail_stage = 5;
-        net_fail_errno = recv_errno; /* 0 means the peer closed without a response */
-        goto done;
-    }
-    head = strstr(response, "\r\n\r\n");
-    if (!head) {
-        net_fail_stage = 6;
-        goto done;
-    }
-    if (strncmp(response, "HTTP/", 5) || !strchr(response, ' ')) {
-        net_fail_stage = 7;
-        goto done;
-    }
-    *status = atoi(strchr(response, ' ') + 1);
-    if (*status >= 200 && *status < 300) rc = 0;
-
-done:
-    close(fd);
-    return rc;
 }
 
 #ifdef CLOUDPROBE_TLS
@@ -401,13 +468,18 @@ mbedtls_ms_time_t mbedtls_ms_time(void) {
 
 static mbedtls_entropy_context tls_entropy;
 static mbedtls_ctr_drbg_context tls_ctr_drbg;
+static mbedtls_x509_crt tls_ca;
 static mbedtls_ssl_config tls_conf;
 static int tls_ready;
+static char tls_ca_loaded[256];
 static int tls_cb_errno;
 
-static int tls_prepare(void) {
+static int tls_prepare(const char *ca_file) {
     int rc;
-    if (tls_ready) return 0;
+    if (tls_ready) {
+        return strcmp(tls_ca_loaded, ca_file) == 0 ? 0 : -1;
+    }
+    if (!ca_file || !*ca_file) return -1;
     rc = (int)psa_crypto_init();
     if (rc != 0) return rc;
     mbedtls_entropy_init(&tls_entropy);
@@ -422,8 +494,17 @@ static int tls_prepare(void) {
         MBEDTLS_SSL_PRESET_DEFAULT);
     if (rc != 0) return rc;
     mbedtls_ssl_conf_rng(&tls_conf, mbedtls_ctr_drbg_random, &tls_ctr_drbg);
-    /* Field validation: verify the encrypted path first; add CA pinning after. */
-    mbedtls_ssl_conf_authmode(&tls_conf, MBEDTLS_SSL_VERIFY_NONE);
+    mbedtls_x509_crt_init(&tls_ca);
+    rc = mbedtls_x509_crt_parse_file(&tls_ca, ca_file);
+    if (rc != 0) {
+        mbedtls_x509_crt_free(&tls_ca);
+        return rc;
+    }
+    if (tls_ca.version == 0) return -1;
+    mbedtls_ssl_conf_ca_chain(&tls_conf, &tls_ca, NULL);
+    /* Never accept an unverified or hostname-mismatched cloud endpoint. */
+    mbedtls_ssl_conf_authmode(&tls_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    snprintf(tls_ca_loaded, sizeof(tls_ca_loaded), "%s", ca_file);
     tls_ready = 1;
     return 0;
 }
@@ -451,8 +532,10 @@ static int tls_recv_cb(void *ctx, unsigned char *buf, size_t len) {
 }
 
 static int https_exchange(const char *connect_host, const char *host_header,
-                          int port, const char *path, const char *token,
-                          const char *body, char *response, size_t cap,
+                          int port, const char *method, const char *path,
+                          const char *token,
+                          const char *body, const char *ca_file,
+                          char *response, size_t cap,
                           int *status) {
     struct sockaddr_in sa;
     mbedtls_ssl_context ssl;
@@ -475,7 +558,7 @@ static int https_exchange(const char *connect_host, const char *host_header,
         net_fail_errno = errno;
         return -1;
     }
-    rc = tls_prepare();
+    rc = tls_prepare(ca_file);
     if (rc != 0) {
         net_fail_stage = 10;
         net_fail_errno = rc;
@@ -499,18 +582,30 @@ static int https_exchange(const char *connect_host, const char *host_header,
         goto done;
     }
 
-    len = snprintf(
-        request_buf, sizeof(request_buf),
-        "POST %s HTTP/1.1\r\nHost: %s\r\n%s%s%s"
-        "Content-Type: application/json\r\nContent-Length: %lu\r\n"
-        "Connection: close\r\n\r\n%s",
-        path, host_header,
-        token ? "Authorization: Bearer " : "",
-        token ? token : "",
-        token ? "\r\n" : "",
-        (unsigned long)strlen(body ? body : ""),
-        body ? body : ""
-    );
+    if (!strcmp(method, "GET")) {
+        len = snprintf(
+            request_buf, sizeof(request_buf),
+            "GET %s HTTP/1.1\r\nHost: %s\r\n%s%s%s"
+            "Connection: close\r\n\r\n",
+            path, host_header,
+            token ? "Authorization: Bearer " : "",
+            token ? token : "",
+            token ? "\r\n" : ""
+        );
+    } else {
+        len = snprintf(
+            request_buf, sizeof(request_buf),
+            "POST %s HTTP/1.1\r\nHost: %s\r\n%s%s%s"
+            "Content-Type: application/json\r\nContent-Length: %lu\r\n"
+            "Connection: close\r\n\r\n%s",
+            path, host_header,
+            token ? "Authorization: Bearer " : "",
+            token ? token : "",
+            token ? "\r\n" : "",
+            (unsigned long)strlen(body ? body : ""),
+            body ? body : ""
+        );
+    }
     if (len < 0 || (size_t)len >= sizeof(request_buf)) {
         net_fail_stage = 3;
         goto done;
@@ -538,6 +633,7 @@ static int https_exchange(const char *connect_host, const char *host_header,
             continue;
         }
         if (need == 0 || need == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) break;
+        if (need == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
         if (need == MBEDTLS_ERR_SSL_WANT_READ ||
             need == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
         net_fail_errno = need;
@@ -567,6 +663,155 @@ done:
     if (fd >= 0) close(fd);
     return rc;
 }
+
+static int https_download(const struct config *c, const char *path,
+                          const char *out_path, size_t expected,
+                          int *status) {
+    struct sockaddr_in sa;
+    mbedtls_ssl_context ssl;
+    int fd = -1, out = -1, rc = -1, ssl_ready = 0, len;
+    size_t sent = 0, total = 0, header_used = 0, body_start = 0;
+    int header_done = 0, need;
+    char header[8192];
+    unsigned char chunk[4096];
+    char *head_end;
+
+    *status = 0;
+    net_fail_stage = 0;
+    net_fail_errno = 0;
+    tls_cb_errno = 0;
+    if (!expected || expected > OTA_MAX_BYTES) return -1;
+    if (!resolve_ipv4(c->cloud_connect_host, c->cloud_port, &sa)) {
+        net_fail_stage = 30;
+        net_fail_errno = errno;
+        return -1;
+    }
+    fd = connect_timeout(&sa, 5);
+    if (fd < 0) {
+        net_fail_stage = 31;
+        net_fail_errno = errno;
+        return -1;
+    }
+    rc = tls_prepare(c->tls_ca_file);
+    if (rc != 0) {
+        net_fail_stage = 32;
+        net_fail_errno = rc;
+        goto done;
+    }
+    mbedtls_ssl_init(&ssl);
+    ssl_ready = 1;
+    rc = mbedtls_ssl_setup(&ssl, &tls_conf);
+    if (rc != 0) {
+        net_fail_stage = 33;
+        net_fail_errno = rc;
+        goto done;
+    }
+    mbedtls_ssl_set_hostname(&ssl, c->cloud_host);
+    mbedtls_ssl_set_bio(&ssl, &fd, tls_send_cb, tls_recv_cb, NULL);
+    rc = mbedtls_ssl_handshake(&ssl);
+    if (rc != 0) {
+        net_fail_stage = 34;
+        net_fail_errno = rc;
+        if (rc == -1 && tls_cb_errno) net_fail_errno = tls_cb_errno;
+        goto done;
+    }
+    len = snprintf(
+        request_buf, sizeof(request_buf),
+        "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"
+        "Connection: close\r\n\r\n",
+        path, c->cloud_host, c->token
+    );
+    if (len < 0 || (size_t)len >= sizeof(request_buf)) {
+        net_fail_stage = 35;
+        goto done;
+    }
+    while (sent < (size_t)len) {
+        need = mbedtls_ssl_write(&ssl, (const unsigned char *)request_buf + sent,
+                                 (size_t)len - sent);
+        if (need > 0) sent += (size_t)need;
+        else if (need == MBEDTLS_ERR_SSL_WANT_READ
+                 || need == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        else {
+            net_fail_stage = 36;
+            net_fail_errno = need;
+            goto done;
+        }
+    }
+    out = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out < 0) {
+        net_fail_stage = 37;
+        net_fail_errno = errno;
+        goto done;
+    }
+    for (;;) {
+        need = mbedtls_ssl_read(&ssl, chunk, sizeof(chunk));
+        if (need == 0 || need == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) break;
+        if (need == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
+        if (need == MBEDTLS_ERR_SSL_WANT_READ
+                || need == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        if (need < 0) {
+            net_fail_errno = need;
+            net_fail_stage = 38;
+            goto done;
+        }
+        if (!header_done) {
+            if (header_used + (size_t)need >= sizeof(header)) {
+                net_fail_stage = 39;
+                goto done;
+            }
+            memcpy(header + header_used, chunk, (size_t)need);
+            header_used += (size_t)need;
+            header[header_used] = '\0';
+            head_end = strstr(header, "\r\n\r\n");
+            if (!head_end) continue;
+            if (strncmp(header, "HTTP/", 5) || !strchr(header, ' ')) {
+                net_fail_stage = 40;
+                goto done;
+            }
+            *status = atoi(strchr(header, ' ') + 1);
+            body_start = (size_t)(head_end + 4 - header);
+            header_done = 1;
+            if (body_start < header_used) {
+                size_t part = header_used - body_start;
+                if (total + part > expected) {
+                    net_fail_stage = 41;
+                    goto done;
+                }
+                if (write(out, header + body_start, part) != (ssize_t)part) {
+                    net_fail_stage = 42;
+                    goto done;
+                }
+                total += part;
+            }
+        } else {
+            if (total + (size_t)need > expected) {
+                net_fail_stage = 41;
+                goto done;
+            }
+            if (write(out, chunk, (size_t)need) != (ssize_t)need) {
+                net_fail_stage = 42;
+                goto done;
+            }
+            total += (size_t)need;
+        }
+    }
+    if (!header_done || total != expected || *status / 100 != 2) {
+        net_fail_stage = 43;
+        goto done;
+    }
+    if (fsync(out) != 0) {
+        net_fail_stage = 44;
+        goto done;
+    }
+    rc = 0;
+
+done:
+    if (out >= 0 && close(out) != 0) rc = -1;
+    if (rc != 0) unlink(out_path);
+    if (ssl_ready) mbedtls_ssl_free(&ssl);
+    if (fd >= 0) close(fd);
+    return rc;
+}
 #endif
 
 /* Find a top-level scalar; all fields are generated without string escapes. */
@@ -581,6 +826,114 @@ static const char *field_value(const char *json, const char *name) {
     colon++;
     while (*colon && isspace((unsigned char)*colon)) colon++;
     return colon;
+}
+
+static int json_escape(const char *src, char *dst, size_t cap) {
+    size_t used = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    if (!cap) return 0;
+    while (*p) {
+        unsigned char c = *p++;
+        if (c == '"' || c == '\\') {
+            if (used + 2 >= cap) return 0;
+            dst[used++] = '\\';
+            dst[used++] = (char)c;
+        } else if (c < 0x20) {
+            if (used + 6 >= cap) return 0;
+            used += (size_t)snprintf(dst + used, cap - used, "\\u%04x", c);
+        } else {
+            if (used + 1 >= cap) return 0;
+            dst[used++] = (char)c;
+        }
+    }
+    if (used >= cap) return 0;
+    dst[used] = '\0';
+    return 1;
+}
+
+static int json_string_field(const char *json, const char *name,
+                             char *out, size_t cap) {
+    const char *p = field_value(json, name);
+    size_t used = 0;
+    if (!p || *p != '"' || cap < 2) return 0;
+    p++;
+    while (*p && *p != '"') {
+        if (*p == '\\' || (unsigned char)*p < 0x20) return 0;
+        if (used + 1 >= cap) return 0;
+        out[used++] = *p++;
+    }
+    if (*p != '"') return 0;
+    out[used] = '\0';
+    return used > 0;
+}
+
+static int json_number_field(const char *json, const char *name,
+                             long long *out) {
+    const char *p = field_value(json, name);
+    char *end = NULL;
+    long long value;
+    if (!p || !*p) return 0;
+    errno = 0;
+    value = strtoll(p, &end, 10);
+    if (errno || end == p) return 0;
+    *out = value;
+    return 1;
+}
+
+static int json_bool_field(const char *json, const char *name, int *out) {
+    const char *p = field_value(json, name);
+    if (!p) return 0;
+    if (!strncmp(p, "true", 4)) {
+        *out = 1;
+        return 1;
+    }
+    if (!strncmp(p, "false", 5)) {
+        *out = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int json_double_field(const char *json, const char *name, double *out) {
+    const char *p = field_value(json, name);
+    char *end = NULL;
+    double value;
+    if (!p || !*p) return 0;
+    errno = 0;
+    value = strtod(p, &end);
+    if (errno || end == p) return 0;
+    *out = value;
+    return 1;
+}
+
+static int parse_version(const char *value, int parts[4]) {
+    int i;
+    const char *p = value;
+    char *end = NULL;
+    for (i = 0; i < 4; i++) parts[i] = 0;
+    if (!value || !*value) return 0;
+    for (i = 0; i < 4; i++) {
+        long v;
+        errno = 0;
+        v = strtol(p, &end, 10);
+        if (errno || end == p || v < 0 || v > 9999) return 0;
+        parts[i] = (int)v;
+        if (*end == '\0') return i + 1;
+        if (*end != '.') return 0;
+        p = end + 1;
+    }
+    return 0;
+}
+
+static int version_compare(const char *left, const char *right) {
+    int a[4], b[4], n, i;
+    n = parse_version(left, a);
+    if (!n || !parse_version(right, b)) return -2;
+    for (i = 0; i < 4; i++) {
+        if (a[i] < b[i]) return -1;
+        if (a[i] > b[i]) return 1;
+    }
+    return 0;
 }
 
 static int snapshot_usable(const char *body) {
@@ -599,12 +952,338 @@ static int post_probe(const struct config *c, const char *path, const char *body
 #ifdef CLOUDPROBE_TLS
     if (c->use_tls)
         return https_exchange(c->cloud_connect_host, c->cloud_host,
-                              c->cloud_port, path, c->token, body, response,
-                              cap, status);
+                              c->cloud_port, "POST", path, c->token, body,
+                              c->tls_ca_file, response, cap, status);
 #endif
-    return http_exchange(c->cloud_connect_host, c->cloud_host, c->cloud_port,
-                         "POST", path, c->token,
-                         body, response, cap, status);
+    net_fail_stage = 9;
+    return -1;
+}
+
+static int enroll_device(struct config *c) {
+    char body[1024];
+    char token[256];
+    char escaped_name[512];
+    int status = 0;
+    int rc;
+    if (!c->claim_code[0]) return 0;
+    if (!json_escape(c->device_name, escaped_name, sizeof(escaped_name))) return 0;
+    if (snprintf(body, sizeof(body),
+                 "{\"code\":\"%s\",\"name\":\"%s\",\"agent_version\":\"%s\"}",
+                 c->claim_code, escaped_name,
+                 CLOUDPROBE_AGENT_VERSION) >= (int)sizeof(body))
+        return 0;
+#ifdef CLOUDPROBE_TLS
+    rc = https_exchange(c->cloud_connect_host, c->cloud_host, c->cloud_port,
+                        "POST", "/api/v1/devices/enroll", NULL, body,
+                        c->tls_ca_file, response_buf, sizeof(response_buf),
+                        &status);
+#else
+    rc = -1;
+#endif
+    if (rc != 0 || status / 100 != 2) {
+        printf("cloudtouareg-agent enroll failed status=%d stage=%d errno=%d\n",
+               status, net_fail_stage, net_fail_errno);
+        fflush(stdout);
+        return 0;
+    }
+    if (!json_string_field(response_buf, "token", token, sizeof(token))) {
+        printf("cloudtouareg-agent enroll response missing token\n");
+        fflush(stdout);
+        return 0;
+    }
+    if (strlen(token) < 32 || strlen(token) >= sizeof(c->token)) return 0;
+    snprintf(c->token, sizeof(c->token), "%s", token);
+    if (c->token_file[0] && !write_secret_file(c->token_file, token)) {
+        printf("cloudtouareg-agent enroll could not persist token_file=%s\n",
+               c->token_file);
+        fflush(stdout);
+        /* The current boot may continue with the in-memory token, but a
+           restart would need a new claim code. Keep the one-time code in
+           config by not clearing it until persistence succeeds. */
+        return 1;
+    }
+    c->claim_code[0] = '\0';
+    return 1;
+}
+
+static int get_endpoint(const struct config *c, const char *path,
+                        char *response, size_t cap, int *status) {
+#ifdef CLOUDPROBE_TLS
+    return https_exchange(c->cloud_connect_host, c->cloud_host, c->cloud_port,
+                          "GET", path, c->token, NULL, c->tls_ca_file,
+                          response, cap, status);
+#else
+    *status = 0;
+    return -1;
+#endif
+}
+
+static int report_ota_versions(const struct config *c,
+                               const char *agent_version,
+                               const char *collector_version) {
+    char body[768];
+    int status = 0;
+    int n;
+    if (collector_version && *collector_version) {
+        n = snprintf(
+            body, sizeof(body),
+            "{\"components\":[{\"name\":\"cloudtouareg-agent\",\"version\":\"%s\"},"
+            "{\"name\":\"CloudTouaregSense.jar\",\"version\":\"%s\"}]}",
+            agent_version, collector_version
+        );
+    } else {
+        n = snprintf(
+            body, sizeof(body),
+            "{\"components\":[{\"name\":\"cloudtouareg-agent\",\"version\":\"%s\"}]}",
+            agent_version
+        );
+    }
+    if (n <= 0 || (size_t)n >= sizeof(body)) return 0;
+    return post_probe(c, "/api/v1/device/ota/versions", body,
+                      response_buf, sizeof(response_buf), &status) == 0
+        && status / 100 == 2;
+}
+
+static int report_ota_result(const struct config *c, const char *id,
+                             const char *status_text, const char *reason) {
+    char escaped[640];
+    char body[1024];
+    int status = 0;
+    if (!json_escape(reason ? reason : "", escaped, sizeof(escaped))) {
+        snprintf(escaped, sizeof(escaped), "%s", "operation failed");
+    }
+    if (snprintf(body, sizeof(body),
+                 "{\"id\":\"%s\",\"status\":\"%s\",\"reason\":\"%s\"}",
+                 id, status_text, escaped) >= (int)sizeof(body))
+        return 0;
+    return post_probe(c, "/api/v1/device/ota/result", body,
+                      response_buf, sizeof(response_buf), &status) == 0
+        && status / 100 == 2;
+}
+
+static void write_component_version(const struct config *c,
+                                    const char *component,
+                                    const char *version) {
+    char text[80];
+    const char *path;
+    if (strcmp(component, "cloudtouareg-agent") == 0)
+        path = c->agent_version_file;
+    else if (strcmp(component, "CloudTouaregSense.jar") == 0)
+        path = c->collector_version_file;
+    else
+        return;
+    snprintf(text, sizeof(text), "%s\n", version);
+    if (!write_text_file_atomic(path, text, 0644)) {
+        printf("cloudtouareg-agent ota version file write failed\n");
+        fflush(stdout);
+    }
+}
+
+static void pipe_safe(char *text) {
+    while (*text) {
+        if (*text == '|' || *text == '\r' || *text == '\n') *text = ' ';
+        text++;
+    }
+}
+
+/* Root supervisor: only receives package paths and writes the two own files.
+   It never performs network I/O; the network child runs as run_uid. */
+static int ota_parent_loop(int read_fd, int write_fd, const struct config *c) {
+    char line[1024];
+    char reply[768];
+    char reason[256];
+    char msg[256];
+    while (read_line_fd(read_fd, line, sizeof(line)) > 0) {
+        char *fields[5];
+        char *p = line;
+        int i, ok = 1;
+        for (i = 0; i < 5; i++) {
+            fields[i] = p;
+            if (i == 4) break;
+            p = strchr(p, '|');
+            if (!p) {
+                ok = 0;
+                break;
+            }
+            *p++ = '\0';
+        }
+        if (!ok || strcmp(fields[0], "APPLY") != 0
+                || strncmp(fields[1], "/tmp/cloudtouareg_ota_", 22) != 0
+                || strstr(fields[1], "..") != NULL
+                || (strcmp(fields[3], "cloudtouareg-agent") != 0
+                    && strcmp(fields[3], "CloudTouaregSense.jar") != 0)
+                || parse_version(fields[4], (int[4]){0}) == 0) {
+            {
+                const char *m = "ERR|invalid OTA request\n";
+                write_all_fd(write_fd, m, strlen(m));
+            }
+            continue;
+        }
+        if (!ota_parking_ok(c, reason, sizeof(reason))) {
+            unlink(fields[1]);
+            pipe_safe(reason);
+            snprintf(reply, sizeof(reply), "PARK|%s\n", reason);
+            write_all_fd(write_fd, reply, strlen(reply));
+            continue;
+        }
+        /* The updater works only on our own app tree. On the target unit
+           /mnt/app can be mounted read-only after boot; the installation
+           scripts already use the same remount for agent/collector updates. */
+        if (strcmp(c->app_root, "/mnt/app") == 0) {
+            if (system("/bin/mount -uw /mnt/app") != 0) {
+                unlink(fields[1]);
+                {
+                    const char *m = "ERR|cannot make own app tree writable\n";
+                    write_all_fd(write_fd, m, strlen(m));
+                }
+                continue;
+            }
+        }
+        msg[0] = '\0';
+        if (ota_apply_tar(c->app_root, fields[1], msg, sizeof(msg)) != 0) {
+            pipe_safe(msg);
+            snprintf(reply, sizeof(reply), "ERR|%s\n",
+                     msg[0] ? msg : "OTA apply failed");
+        } else {
+            write_component_version(c, fields[3], fields[4]);
+            snprintf(reply, sizeof(reply), "OK|%s\n",
+                     msg[0] ? msg : "installed");
+        }
+        write_all_fd(write_fd, reply, strlen(reply));
+    }
+    return 0;
+}
+
+static int safe_ota_id(const char *id) {
+    size_t i, n = strlen(id);
+    if (n < 8 || n > 64) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)id[i];
+        if (!(isalnum(c) || c == '-' || c == '_')) return 0;
+    }
+    return 1;
+}
+
+static void handle_ota_command(struct config *c, const char *json,
+                               long long *clock_offset,
+                               char *agent_version, size_t agent_cap,
+                               char *collector_version, size_t collector_cap,
+                               int to_parent, int from_parent) {
+    const char *command = field_value(json, "command");
+    char id[80], component[64], target[64], download[256], sha[65];
+    char out_path[256], reason[256], reply[768], line[1024];
+    char current[64];
+    long long size = 0, expires = 0, server_now = 0;
+    long long now, effective;
+    int status = 0, cmp;
+
+    if (!command || !strncmp(command, "null", 4)) return;
+    if (!json_string_field(json, "id", id, sizeof(id))
+            || !json_string_field(json, "component", component, sizeof(component))
+            || !json_string_field(json, "version", target, sizeof(target))
+            || !json_string_field(json, "downloadPath", download, sizeof(download))
+            || !json_string_field(json, "sha256", sha, sizeof(sha))
+            || !json_number_field(json, "size", &size)
+            || !json_number_field(json, "expiresAt", &expires)) {
+        printf("cloudtouareg-agent ota ignored malformed command\n");
+        fflush(stdout);
+        return;
+    }
+    if (json_number_field(json, "serverNow", &server_now)) {
+        *clock_offset = server_now - epoch_seconds();
+    }
+    if (!safe_ota_id(id)
+            || (strcmp(component, "cloudtouareg-agent") != 0
+                && strcmp(component, "CloudTouaregSense.jar") != 0)
+            || strlen(sha) != 64
+            || size <= 0 || size > OTA_MAX_BYTES
+            || strncmp(download, "/api/v1/device/ota/packages/", 28) != 0
+            || strchr(download, ' ') != NULL) {
+        if (safe_ota_id(id)) report_ota_result(c, id, "rejected", "invalid command");
+        return;
+    }
+    if (strcmp(component, "cloudtouareg-agent") == 0)
+        snprintf(current, sizeof(current), "%s", agent_version);
+    else
+        snprintf(current, sizeof(current), "%s", collector_version);
+    if (!current[0]) {
+        report_ota_result(c, id, "rejected", "installed version unknown");
+        return;
+    }
+    cmp = version_compare(target, current);
+    if (cmp == -2) {
+        report_ota_result(c, id, "rejected", "invalid target version");
+        return;
+    }
+    if (cmp == 0) {
+        report_ota_result(c, id, "applied", "already at target version");
+        return;
+    }
+    if (cmp < 0) {
+        report_ota_result(c, id, "rejected", "downgrade is not allowed");
+        return;
+    }
+    now = epoch_seconds();
+    effective = now + *clock_offset;
+    if (effective > expires) return;
+    if (!ota_parking_ok(c, reason, sizeof(reason))) {
+        printf("cloudtouareg-agent ota waiting: %s\n", reason);
+        fflush(stdout);
+        return;
+    }
+    snprintf(out_path, sizeof(out_path), "/tmp/cloudtouareg_ota_%s.tar", id);
+    if (https_download(c, download, out_path, (size_t)size, &status) != 0
+            || status / 100 != 2) {
+        report_ota_result(c, id, "failed", "package download failed");
+        return;
+    }
+    {
+        char actual[65];
+        if (t_sha256_file(out_path, actual) != 0
+                || strcasecmp(actual, sha) != 0) {
+            unlink(out_path);
+            report_ota_result(c, id, "failed", "package checksum mismatch");
+            return;
+        }
+    }
+    now = epoch_seconds();
+    if (now + *clock_offset > expires) {
+        unlink(out_path);
+        report_ota_result(c, id, "rejected", "command expired before install");
+        return;
+    }
+    if (to_parent < 0 || from_parent < 0) {
+        unlink(out_path);
+        report_ota_result(c, id, "failed", "privileged updater unavailable");
+        return;
+    }
+    if (snprintf(line, sizeof(line), "APPLY|%s|%s|%s|%s\n",
+                 out_path, id, component, target) >= (int)sizeof(line)) {
+        unlink(out_path);
+        report_ota_result(c, id, "failed", "OTA request too long");
+        return;
+    }
+    if (write_all_fd(to_parent, line, strlen(line)) != 0
+            || read_line_fd(from_parent, reply, sizeof(reply)) <= 0) {
+        unlink(out_path);
+        report_ota_result(c, id, "failed", "updater supervisor unavailable");
+        return;
+    }
+    unlink(out_path);
+    if (!strncmp(reply, "OK|", 3)) {
+        if (strcmp(component, "cloudtouareg-agent") == 0)
+            snprintf(agent_version, agent_cap, "%s", target);
+        else
+            snprintf(collector_version, collector_cap, "%s", target);
+        report_ota_result(c, id, "applied",
+                          reply[3] ? reply + 3 : "installed");
+    } else if (!strncmp(reply, "PARK|", 5)) {
+        report_ota_result(c, id, "rejected", reply + 5);
+    } else {
+        report_ota_result(c, id, "failed",
+                          !strncmp(reply, "ERR|", 4) && reply[4]
+                              ? reply + 4 : "OTA apply failed");
+    }
 }
 
 static int fetch_local_snapshot(const struct config *c, char **body_out, int *code_out) {
@@ -638,6 +1317,49 @@ static int fetch_local_snapshot(const struct config *c, char **body_out, int *co
     }
     *body_out = b;
     *code_out = 200;
+    return 1;
+}
+
+static int ota_parking_ok(const struct config *c, char *reason, size_t rcap) {
+    FILE *f;
+    size_t n;
+    char *b, *e;
+    int parked = 0;
+    double speed = 0.0;
+
+    f = fopen(c->local_snapshot_file, "r");
+    if (!f) {
+        snprintf(reason, rcap, "vehicle state unavailable");
+        return 0;
+    }
+    n = fread(ota_snapshot_buf, 1, sizeof(ota_snapshot_buf) - 1, f);
+    if (ferror(f) || !feof(f) || n == 0) {
+        fclose(f);
+        snprintf(reason, rcap, "vehicle state unavailable");
+        return 0;
+    }
+    fclose(f);
+    ota_snapshot_buf[n] = '\0';
+    b = ota_snapshot_buf;
+    while (*b && isspace((unsigned char)*b)) b++;
+    e = b + strlen(b);
+    while (e > b && isspace((unsigned char)e[-1])) *--e = '\0';
+    if (e - b < 2 || *b != '{' || e[-1] != '}' || !snapshot_usable(b)) {
+        snprintf(reason, rcap, "vehicle state unavailable");
+        return 0;
+    }
+    if (!json_bool_field(b, "parked", &parked) || !parked) {
+        snprintf(reason, rcap, "vehicle is not parked");
+        return 0;
+    }
+    if (!json_double_field(b, "speedKmh", &speed)) {
+        snprintf(reason, rcap, "vehicle speed unavailable");
+        return 0;
+    }
+    if (speed < 0.0 || speed > 0.5) {
+        snprintf(reason, rcap, "vehicle is moving");
+        return 0;
+    }
     return 1;
 }
 
@@ -948,7 +1670,12 @@ int main(int argc, char **argv) {
     const char *path = "/mnt/app/eso/bin/apps/cloudtouareg/agent.conf";
     int once = 0;
     long long seq = 0;
+    long long last_ota_poll = 0;
     char detail[200] = "boot";
+    char agent_version[64] = {0};
+    char collector_version[64] = {0};
+    int child_to_parent[2] = {-1, -1};
+    int parent_to_child[2] = {-1, -1};
 
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -959,12 +1686,50 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cloudtouareg-agent: cannot read config %s\n", path);
         return 2;
     }
+    if (!c.token[0] && c.token_file[0]
+            && read_secret_file(c.token_file, c.token, sizeof(c.token))) {
+        c.claim_code[0] = '\0';
+    }
+    snprintf(agent_version, sizeof(agent_version), "%s",
+             CLOUDPROBE_AGENT_VERSION);
+    read_version_file(c.agent_version_file, agent_version, sizeof(agent_version));
+    read_version_file(c.collector_version_file, collector_version,
+                      sizeof(collector_version));
     long long clock_offset = 0;
     spool_select_dir(&c);
     printf("cloudtouareg-agent spool_dir=%s\n", c.spool_dir);
     fflush(stdout);
     snprintf(connect_bind_source, sizeof(connect_bind_source), "%s", c.bind_source);
     snprintf(connect_bind_interface, sizeof(connect_bind_interface), "%s", c.bind_interface);
+    if (!c.token[0]) {
+        for (;;) {
+            if (enroll_device(&c)) break;
+            if (once) return 4;
+            sleep((unsigned int)c.interval);
+        }
+    }
+    if (pipe(child_to_parent) != 0 || pipe(parent_to_child) != 0) {
+        fprintf(stderr, "cloudtouareg-agent: cannot create OTA supervisor pipe\n");
+        return 5;
+    }
+    {
+        pid_t child = fork();
+        if (child < 0) {
+            fprintf(stderr, "cloudtouareg-agent: cannot fork OTA supervisor\n");
+            return 5;
+        }
+        if (child > 0) {
+            int rc;
+            int status;
+            close(child_to_parent[1]);
+            close(parent_to_child[0]);
+            rc = ota_parent_loop(child_to_parent[0], parent_to_child[1], &c);
+            waitpid(child, &status, 0);
+            return rc;
+        }
+        close(child_to_parent[0]);
+        close(parent_to_child[1]);
+    }
     /*
      * The MH2p pf anchors mmi_data/mmi_post only pass ecm0 outbound traffic
      * for uid 65534 (and one other service uid). The probe was launched as
@@ -1004,6 +1769,22 @@ int main(int argc, char **argv) {
                             last_snapshot_size == (long long)snapshot_stat.st_size);
                 if (!changed && !pending) {
                     if (once) break;
+                    if (mono_seconds() - last_ota_poll >= 30) {
+                        int ota_status = 0;
+                        (void)report_ota_versions(&c, agent_version, collector_version);
+                        if (get_endpoint(&c, "/api/v1/device/ota/command",
+                                         response_buf, sizeof(response_buf),
+                                         &ota_status) == 0
+                                && ota_status / 100 == 2) {
+                            handle_ota_command(
+                                &c, response_buf, &clock_offset,
+                                agent_version, sizeof(agent_version),
+                                collector_version, sizeof(collector_version),
+                                child_to_parent[1], parent_to_child[0]
+                            );
+                        }
+                        last_ota_poll = mono_seconds();
+                    }
                     // Event-woken CloudSense writes this file. Poll it every
                     // second (instead of the normal 5s upload cadence) so an
                     // event-triggered snapshot is uploaded within ~1s.
@@ -1055,6 +1836,23 @@ int main(int argc, char **argv) {
                        sizeof(response_buf), &hb_status) == 0 && hb_status / 100 == 2) {
             long long server_now = response_server_now(response_buf);
             if (server_now > 0) clock_offset = server_now - now;
+            if (seq % 12 == 0) {
+                (void)report_ota_versions(&c, agent_version, collector_version);
+            }
+            if (seq % 6 == 0) {
+                int ota_status = 0;
+                if (get_endpoint(&c, "/api/v1/device/ota/command",
+                                 response_buf, sizeof(response_buf),
+                                 &ota_status) == 0
+                        && ota_status / 100 == 2) {
+                    handle_ota_command(
+                        &c, response_buf, &clock_offset,
+                        agent_version, sizeof(agent_version),
+                        collector_version, sizeof(collector_version),
+                        child_to_parent[1], parent_to_child[0]
+                    );
+                }
+            }
             if (c.spool_dir[0]) {
                 int flushed = spool_flush(&c, response_buf, sizeof(response_buf), &snap_status,
                                           clock_offset);

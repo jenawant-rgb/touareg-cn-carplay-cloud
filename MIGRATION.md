@@ -79,11 +79,11 @@
 
 仍待完成：
 
-1. 升级核心尚未接入云端指令传输、驻车/车速条件确认和车端执行流程；量产签名公钥未注入（当前两个槽位都未启用，因此默认拒绝所有升级包；测试使用专用测试钥匙）。
+1. 云端 OTA 传输、驻车/静止和版本校验、代理侧 root 监督进程/独立升级核心执行已实现并通过宿主等价测试；发布流水线仍需注入自己的真实量产公钥并产出审计记录（默认开发构型两个槽位仍未启用，测试使用专用测试钥匙）。
 2. 独立 U 盘打包器可生成目录，但还没有在实车上完成“只装新产品 / HUD / Siri / HUD+Siri”的组合安装、卸载、后装/先装验收，也没有结论性的 DSI 双订阅资源测量。
 3. 公共 SaaS 尚未实际部署；`INVITE_REQUIRED=1`、VAPID、备份保留轮换、真实 PostgreSQL
    恢复演练和运营监控告警仍需按部署文档执行。SaaS 代码没有计费功能。
-4. 代理的 TLS 服务器证书校验仍沿用迁移基线的 `VERIFY_NONE`；生产发布前必须修复。
+4. 代理 TLS 证书链、有效期和主机名校验已实现；实际车机网络、系统时钟和生产证书续期仍需真实环境验收。
 
 ## M3/M4：SaaS 最小纵切与上线硬化
 
@@ -99,6 +99,25 @@
   SQLite/PostgreSQL 备份恢复工具与 SQLite 恢复演练。
 - 新增测试：旧库迁移、跨租户读/改/删、只读成员、设备撤销、邀请码、Outbox 租约、
   限流、隐私删除、Worker 进程、备份恢复。
+
+## 车端领取、TLS 与 OTA
+
+- 代理首次启动以一次性领取码换取设备专属令牌，并写入 0600 的 `device.token`；
+  安装工具/USB builder 支持领取码、设备名和 CA 路径，CA bundle 随包安装。
+- 代理 HTTP 明文回退和 `VERIFY_NONE` 删除，强制校验 CA 链、有效期和主机名；
+  mbedTLS 3.x 的新会话 ticket 警告按可继续处理。
+- 云端新增 `firmware_releases`、`device_component_versions`、`ota_commands` 及
+  bootstrap 发布、device bearer 领取/下载/版本/结果接口；owner 创建指令需要密码
+  二次确认、一次性指令 ID、幂等键、短有效期和单设备进行中指令互斥。
+- 代理网络子进程降权；无网络的 root 父进程重新检查驻车/速度并调用独立升级核心，
+  验签/白名单/原子安装/回滚，失败不外溢到旧组件。上传代理与采集器版本侧文件
+  随安装和成功后升级维护。
+- 发版工具 `tools/ota_release.py` 支持 Ed25519 密钥生成、公钥 C 头、签名 TAR 和
+  上传；`edge/cloudagent/build.py` 可注入公钥头并用 `--require-ota-key` 拒绝空槽
+  发布。私钥不进仓库。
+- 新增云端 OTA 合同、签名包/公钥注入/updater 假车辆根、以及同一 C 源码宿主机
+  真实 HTTPS FastAPI 端到端测试（领取码、TLS 错误 CA/主机名、版本上报、行驶中
+  拒绝、驻车后安装）。实车与真实生产私钥验收仍未执行。
 
 ## 验证记录
 
@@ -143,16 +162,18 @@
 验证流程已固化为 [`tools/verify.sh`](tools/verify.sh)，细节见
 [`docs/architecture/verification.md`](docs/architecture/verification.md)。
 
-### M3/M4（当前）
+### M3/M4 与车端硬化（当前）
 
 | 检查 | 结果 |
 | --- | --- |
-| `cd apps/api && .venv/bin/python -m pytest -q tests` | **77 passed, 2 skipped** |
+| `cd apps/api && .venv/bin/python -m pytest -q tests` | **79 passed, 2 skipped** |
 | `cd apps/web && npm test && npm run build` | **11 passed**，构建成功 |
 | `python3 tools/check_independence.py` | 通过（309 个运行文件，无遗留例外） |
 | `python3 tools/backup_restore.py ...` 恢复演练 | 通过（账号/成员/会话/设备/车辆数据恢复） |
 | Worker `--once` + 心跳 | 通过 |
 | 隔离 Docker Compose（PostgreSQL 16 + web + worker） | 通过；含 DB 中断/恢复、强制重建和 pg_dump/pg_restore |
+| 安装/配置/打包/签名 OTA 发版测试 | 39 passed, 4 subtests passed |
+| 代理宿主机 HTTPS E2E（领取码 / TLS / OTA） | 通过；错误 CA 与主机名不匹配均拒绝，移动中不安装 |
 
 ## 许可
 

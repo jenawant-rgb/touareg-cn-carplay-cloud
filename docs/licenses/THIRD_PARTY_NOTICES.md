@@ -40,3 +40,9 @@ All independent original components in `a78c7/touareg-cn-carplay-mods` (`src/hud
 - Attribution: Copyright (c) 2017-2019 Loup Vaillant (<https://monocypher.org/>).
 - Components: Embedded cryptographic primitives under `src/voice-climate/vw_homekit/third_party/` (`monocypher.{c,h}` and `monocypher-ed25519.{c,h}`), statically compiled into `vw_homekit` for HAP-IP pairing handshake (SRP-6a / HKDF-SHA-512 / Ed25519) and encrypted session transport (ChaCha20-Poly1305 AEAD).
 - License text: [`Monocypher_LICENSE.md`](Monocypher_LICENSE.md).
+
+## 9. certifi CA bundle (MPL-2.0)
+- Attribution: certifi authors (<https://github.com/certifi/python-certifi>), 2025.10.05 bundle.
+- Component: `edge/cloudagent/ca-bundle.pem`, installed as the agent's explicit
+  TLS server trust anchors; it is not used as an application HTTP client CA store.
+- License text: [`certifi_LICENSE.txt`](certifi_LICENSE.txt).

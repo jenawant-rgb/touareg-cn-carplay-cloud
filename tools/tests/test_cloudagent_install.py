@@ -55,7 +55,12 @@ def test_install_writes_only_own_files_and_keeps_foreign_modules(tmp_path):
     target = app / "eso" / "bin" / "apps" / "cloudtouareg"
     assert (target / "cloudtouareg-agent").read_bytes() == (PACKAGE / "Update" / "cloudtouareg-agent").read_bytes()
     assert "token=" + "a" * 64 in (target / "agent.conf").read_text()
+    assert (target / "ca-bundle.pem").read_bytes() == (
+        PACKAGE / "Update" / "ca-bundle.pem"
+    ).read_bytes()
+    assert (target / "agent.version").read_text().strip() == "0.1.0"
     assert oct((target / "agent.conf").stat().st_mode & 0o777) == "0o600"
+    assert oct((target / "ca-bundle.pem").stat().st_mode & 0o777) == "0o644"
     assert oct((target / "cloudtouareg-agent").stat().st_mode & 0o777) == "0o755"
     assert (ota / "modkit" / "Mods" / "VW_CT" / "Persist" / "install.sh").is_file()
     assert (ota / "modkit" / "Mods" / "VW_HUD_2_ClusterNav" / "Persist" / "install.sh").read_text() == "hud"

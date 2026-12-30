@@ -36,6 +36,8 @@ echo "=== Installer, provisioning and helper tests ==="
     edge/installer/tests \
     tools/tests/test_cloudagent_install.py \
     tools/tests/test_cloudsense_install.py \
+    tools/tests/test_ota_release.py \
+    tools/tests/test_ota_agent_e2e.py \
     tools/cloud-check/test_check.py
 
 echo "=== Updater host test ==="

@@ -70,6 +70,7 @@ def test_install_reuses_free_slot_and_preserves_foreign_entries(tmp_path):
     lateload = next(line for line in text.splitlines() if line.startswith("Bundle.Startup.Lateload"))
     assert "102" in lateload.split("=", 1)[1].split(",")
     assert (tmp_path / "jars" / JAR).is_file()
+    assert (tmp_path / "jars" / "CloudTouaregSense.version").read_text().strip() == "0.1.0"
 
 
 def test_second_install_reuses_own_slot_and_is_idempotent(tmp_path):
@@ -96,6 +97,7 @@ def test_uninstall_removes_only_own_entries(tmp_path):
     for line in BASE.splitlines()[1:]:
         assert line in text
     assert not (tmp_path / "jars" / JAR).exists()
+    assert not (tmp_path / "jars" / "CloudTouaregSense.version").exists()
 
 
 def test_preexisting_owned_slot_is_reused(tmp_path):

@@ -17,7 +17,7 @@ M1 为了先保存原云产品的行为等价基线，暂时沿用了来源仓�
    - `apps/worker/`：Outbox Worker 独立进程；
    - `edge/cloudsense/`：独立 Java/J9 只读采集器；
    - `edge/cloudagent/`：独立 QNX 上传代理；
-   - `edge/updater/`：独立签名升级核心（尚未接入云端指令传输）；
+   - `edge/updater/`：独立签名升级核心（已由代理的云端 OTA 流程调用）；
    - `edge/installer/`：独立配置/安装工具；
    - `edge/packages/`：车机安装模块与安装底座；
    - `deploy/`：Docker/Compose/发布打包；

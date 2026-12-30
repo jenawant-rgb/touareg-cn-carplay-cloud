@@ -5,6 +5,7 @@
 ## 文件
 
 - `Update/cloudtouareg-agent`：QNX 6.6 ARMv7 只读上传代理；
+- `Update/ca-bundle.pem`：TLS 服务器证书校验用的独立 CA 根证书束；
 - `Update/install.sh`：只安装自己的二进制、配置和开机钩子；
 - `Update/uninstall.sh`：只删除自己的应用目录、开机钩子、日志和离线队列；
 - `Persist/install.sh`：开机启动钩子；
@@ -14,15 +15,19 @@
 ## 独立行为
 
 - 只读取 `/tmp/cloudtouareg_snapshot.json`；没有该文件或文件无效时按采集失败上报，不访问旧 VoiceClimate `/snapshot`、不读取 `/tmp/dash.state`、不读取旧 HUD/云端文件。
-- 只向配置的 HTTPS 端点上传，使用自己的设备令牌；不监听本地控制台端口，不使用 8080 / 6001 / 2012。
+- 只向配置的 HTTPS 端点上传，强制校验证书链和主机名；支持一次性领取码换取
+  每设备令牌，令牌写入权限 600 的 `device.token`；不监听本地控制台端口，不使用 8080 / 6001 / 2012。
 - 只写自己的 `/tmp/cloudtouareg_agent.log`、临时配置、`cloudtouareg_spool` 队列；不复制、不读取其他模块日志。
 - 不修改网络、防火墙、休眠或原厂服务，不注册 OSGi 槽位。
-- 不读写旧 `.ota_*` 事务目录；升级由后续独立更新组件处理。
+- 不读写旧 `.ota_*` 事务目录；升级只使用自己的 `.update` 事务目录和签名包。
 - 默认配置运行 UID 1065，沿用原项目已经实车验证的 `ecm1` 出网绑定方式；`Persist` 不阻塞 ModKit 启动流程，等待 `ecm1` 的逻辑在自己的后台子进程中执行。
 
-## 已知边界
+## 升级与共存
 
-当前代理仍保留旧上传协议 `/api/probe/heartbeat|snapshots`，设备身份和云端 API 的 SaaS 改造继续在后续里程碑进行。当前 TLS 客户端仍沿用基线行为（服务器证书校验待后续安全阶段补齐）；在这之前不要把产品暴露到不受信网络或直接面向车主发布。
+代理内含独立升级核心，只允许替换 `cloudtouareg-agent` 与
+`CloudTouaregSense.jar`；没有旧 HUD/Siri 白名单、旧公钥或免签路径。网络子进程
+降权运行，无网络的 root 父进程负责在驻车/静止快照条件下执行验签、安装和回滚；
+量产包必须使用发布流水线注入的产品公钥。实车 HUD/Siri 组合验收仍需单独执行。
 
 ## 验证
 

@@ -12,6 +12,8 @@ echo "=== CloudTouareg agent install ($RELEASE_VERSION) ==="
 [ -n "$MOD_PATH" ] || { echo "ERROR: MOD_PATH is not set"; exit 1; }
 [ -f "$MOD_PATH/cloudtouareg-agent" ] || { echo "ERROR: cloudtouareg-agent missing"; exit 1; }
 [ -f "$MOD_PATH/agent.conf" ] || { echo "ERROR: agent.conf missing"; exit 1; }
+[ -s "$MOD_PATH/ca-bundle.pem" ] || { echo "ERROR: ca-bundle.pem missing"; exit 1; }
+[ -s "$MOD_PATH/agent.version" ] || { echo "ERROR: agent.version missing"; exit 1; }
 
 if [ "$APP_ROOT" = "/mnt/app" ] && [ ! -d "$APP_ROOT/eso" ]; then
     mount -t qnx6 /dev/mnanda0t177.1 /mnt/app || {
@@ -46,6 +48,22 @@ cp "$MOD_PATH/agent.conf" "$D/agent.conf.ctnew" && \
     mv -f "$D/agent.conf.ctnew" "$D/agent.conf" || {
     echo "ERROR: agent config install failed"
     rm -f "$D/agent.conf.ctnew"
+    exit 1
+}
+
+cp "$MOD_PATH/ca-bundle.pem" "$D/ca-bundle.pem.ctnew" && \
+    chmod 644 "$D/ca-bundle.pem.ctnew" && \
+    mv -f "$D/ca-bundle.pem.ctnew" "$D/ca-bundle.pem" || {
+    echo "ERROR: agent CA bundle install failed"
+    rm -f "$D/ca-bundle.pem.ctnew"
+    exit 1
+}
+
+cp "$MOD_PATH/agent.version" "$D/agent.version.ctnew" && \
+    chmod 644 "$D/agent.version.ctnew" && \
+    mv -f "$D/agent.version.ctnew" "$D/agent.version" || {
+    echo "ERROR: agent version install failed"
+    rm -f "$D/agent.version.ctnew"
     exit 1
 }
 

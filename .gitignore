@@ -22,6 +22,12 @@ apps/api/.env
 *.sqlite
 *.sqlite3
 
+# Release signing material. The private key and generated public-key header
+# are produced outside the source tree and injected into a release build.
+*.key
+ota_pubkey_provisioned*.h
+ota_pubkey_rotation*.h
+
 # macOS / editor artefacts
 .DS_Store
 ._*

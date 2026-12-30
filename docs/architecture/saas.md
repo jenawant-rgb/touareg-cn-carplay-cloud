@@ -120,15 +120,16 @@ python tools/backup_restore.py restore --database-url "$DATABASE_URL" \
 ## 已知边界
 
 - 没有实现计费；非商业免费路线及原许可/署名保持不变。
-- 生产 TLS 证书校验（上传代理的 `VERIFY_NONE`）、量产升级公钥、云端 OTA 指令/
-  驻车执行、实车 HUD/Siri 共存验收仍不属于本 SaaS 硬化范围。
+- 车端领取、TLS 服务器证书校验和云端 OTA 指令/驻车执行链已实现，见
+  [`edge-updates.md`](edge-updates.md)；实车 HUD/Siri 共存验收和真实车机网络/
+  时钟验收仍不在本 SaaS 硬化范围。
 - 实时 WebSocket 广播是单进程优化；其它 API 实例上的更新由 PWA 每 60 秒轮询
   兜底。持久事件不依赖 WebSocket。
 - VIN 字段只预留不可逆摘要/脱敏显示，当前没有车主页面或车端上传使用它。
 
 ## 验证记录
 
-- API：`77 passed, 2 skipped`
+- API：`79 passed, 2 skipped`
 - PWA：`11 passed`，生产构建成功
 - 隔离 Docker Compose：PostgreSQL 16 + web + worker 通过，覆盖数据库中断/恢复、
   强制重建、`pg_dump`/`pg_restore`

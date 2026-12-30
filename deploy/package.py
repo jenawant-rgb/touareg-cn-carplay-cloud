@@ -18,6 +18,7 @@ files = [
     "apps/api/backend/tenancy.py",
     "apps/worker/worker.py",
     "tools/backup_restore.py",
+    "tools/ota_release.py",
     "apps/web/package.json",
     "apps/web/package-lock.json",
     "apps/web/index.html",

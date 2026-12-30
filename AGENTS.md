@@ -28,6 +28,8 @@
 4. Java 1.4/J9 产物提交前运行 `python3 tools/check_j9_jar.py --pkg cloudtouareg.sense <jar>`（采集器）；其它新产品 Bundle 使用各自独立包名，不能再用 `vwcs`。
 5. 不得为了消除检查告警而删除旧产品许可证或来源注释；修检查或更新检查规则必须保留真实约束。
 6. 修改升级核心后运行 `cc -std=c99 -Wall -Wextra -Werror -I. tools/tests/test_updater.c -o /tmp/test_updater && /tmp/test_updater`，并确认旧模块/旧公钥/旧 `.ota_*` 状态不会被接受或写入。
+7. 代理不得恢复明文 HTTP、`MBEDTLS_SSL_VERIFY_NONE` 或跳过主机名校验；修改 TLS/领取后运行 `tools/tests/test_ota_agent_e2e.py`，并重建 QNX 代理与 ABI 门禁。
+8. 量产 OTA 公钥必须通过 `tools/ota_release.py public-header` 生成并由 `edge/cloudagent/build.py --ota-pubkey-header ... --require-ota-key` 注入；私钥不能进仓库/日志，默认未启用公钥的构建不能当发布包。修改 OTA 后运行 `tools/tests/test_ota_release.py`、`test_ota_agent_e2e.py` 和 API `test_ota.py`。
 
 ## 4. 升级与数据边界
 
@@ -39,4 +41,4 @@
 
 ## 5. 当前阶段
 
-本仓库已完成 M1 迁移、M2 独立化核心、M3 SaaS 最小纵切和 M4 上线硬化，详见 [`docs/architecture/saas.md`](docs/architecture/saas.md)。仍未完成的是实车 HUD/Siri 共存验收、量产签名公钥注入、升级核心接入云端指令/驻车执行、代理 TLS 服务器证书校验，以及真实公共部署的 PostgreSQL 灾备/保留轮换和运营流程。不要把这些未完成项当成代码已经交付车主；也不要为了通过检查删掉隔离、许可证或隐私约束。
+本仓库已完成 M1 迁移、M2 独立化核心、M3 SaaS 最小纵切、M4 上线硬化，以及车端领取/TLS/云端 OTA 执行链，详见 [`docs/architecture/saas.md`](docs/architecture/saas.md) 与 [`docs/architecture/edge-updates.md`](docs/architecture/edge-updates.md)。仍未完成的是实车 HUD/Siri 共存验收、车机真实网络/时钟和真实产品私钥签名包的实车验收，以及真实公共部署的 PostgreSQL 灾备/保留轮换和运营流程；真实量产公钥必须由发布流水线注入，仓库默认构型保持未启用。不要把这些未完成项当成代码已经交付车主；也不要为了通过检查删掉隔离、许可证、TLS、验签或隐私约束。
