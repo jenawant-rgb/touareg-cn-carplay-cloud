@@ -1,0 +1,41 @@
+diff --git "a/docs/10-\344\272\221\302\267\351\200\224\351\224\220.md" "b/docs/10-\344\272\221\302\267\351\200\224\351\224\220.md"
+index 5911cc5..4944c22 100644
+--- "a/docs/10-\344\272\221\302\267\351\200\224\351\224\220.md"
++++ "b/docs/10-\344\272\221\302\267\351\200\224\351\224\220.md"
+@@ -648,6 +648,22 @@ U 盘刷入后卸掉了 VW_VoiceClimate（bundle 99），装有 `VW_CloudSense`
+   noteActivityWake()（共用 gearWakeEpoch 唤醒），让 CloudSense 立刻 build 并写新 snapshot，CloudProbe 5s 轮询发现 mtime
+   后上传。noteGearMode 改成调用 noteActivityWake。仍需实车验证：下次解锁/锁车后看是否马上出现 locked=true。
+ 
++## 23 锁车后网络 / 断电边界观察（2026-12-25 晚，待实车）
++
++- 另一位车主的「众行家」App 能远程鸣笛/闪灯/解锁，不等于锁车后 MH2p 的 ecm0/ecm1 还有网：
++  VW 公开资料里的远程服务走独立常电的 OCU（J949 等，带 eSIM，按需唤醒控制单元），
++  本仓库实测的 MH2p 则在熄火锁车后随 CAN 休眠整机断电。
++- 新增只读 `VW_SleepProbe`（`src/sleepprobe`、`USB/未选模块/VW_SleepProbe`）每 ~20 s 把
++  `mono`/`utc`/各网卡 up+IPv4/默认路由/CloudSense `locked` 与两个 `/tmp` 文件年龄写 SD 卡
++  `sleep_probe/watch.log`；锁后 3 分钟加密到 5 秒。首次开机另写只读 `discovery.log`。
++  不改路由/pf/OOC/休眠，不发网包，不上传。
++- 打包：`python3 src/sleepprobe/build.py` + `build_usb.py` → `src/out/sleep-probe/mytouareg-sleepprobe-usb.zip`
++  （只带 ModKit 底座和 `Mods/VW_SP`，不含 DEVICE_KEY，不卸载现有模块）。装完拔 U 盘，
++  另插 FAT32 SD；熄火锁车至少 20 分钟；回来解锁后拔卡。
++- 判读：`python3 tools/sleepprobe/summarize.py <SD>/sleep_probe/watch.log [--all] [--json]`。
++  若最后一条网卡/默认路由仍在而日志一起停 → 更像整机断电；若网卡先掉而日志继续写 →
++  才是网络先停，可再研究重拨/保活。详见 `docs/11-锁车后网络与远程控车.md`。
++
+ ## 24. 手机通知推送：PWA Web Push（2026-12-29）
+ 
+ - 目标：让「云·途锐」的提醒在手机锁屏 / App 未打开时也能到达手机。当前只做 iPhone
+diff --git a/docs/README.md b/docs/README.md
+index ad5c294..c570d35 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -32,6 +32,9 @@ MH2p（MIB2+ High）是大众集团多个品牌共用的车机平台。据 [MH2p
+ | [08 全屏百度 CarLife 增强](08-全屏百度CarLife增强.md) | 15 寸点对点满屏（`1664×736@20fps`）、2016 原厂 SDK 防崩护盾、挡风 HUD 转向箭头与拔线 1 秒自动清 HUD、`bt_audio_lock` 蓝牙防抢焦点及与 CarPlay 共存边界 |
+ | [09 Siri 与家庭控车](09-Siri与家庭控车.md) | 独占 OSGi 99 槽位、`vw_homekit` 35 个原生 Apple HomeKit 配件（按硬件自动过滤）、车窗/天窗/车门/后备箱纯只读忘关检测、`:8080`/`:6001` 遥控面板、3 条免 App 快捷指令及安全与网络边界 |
+ | [10 云·途锐](10-云·途锐.md) | 手机私有车况云端：只读车况 / 门窗 / 胎压 / 停车位置、行程轨迹与用车分析、保养提醒；双数据源（只装云·途锐用轻量只读采集，装了仪表/HUD 复用 52 项遥测）、安装期依赖互斥、统一快照、安全边界与实车验证记录 |
++| [11 锁车后网络与远程控车](11-锁车后网络与远程控车.md) | 区分车机 ecm0/ecm1 与原厂 OCU/eSIM 的「有网」；VW_SleepProbe 被动观察锁车后网卡/路由/断电边界、断电发现清单、SD 日志汇总与下一步判读（第一轮，待实车） |
++| [12 众行家原厂链路与 OBD 替代评估](12-众行家原厂链路与OBD替代评估.md) | Touareg 的 Security & Service 走 J533（0019）带 eSIM 的常电网关，不是 MH2p；原厂上报/远程控车链路、OBD 为何不够、自建替代 OCU 的三件套与路线评估 |
++| [13 自建 OCU 落地方案](13-自建OCU落地方案.md) | 四动作最小版：BOM 与价格/购买、途锐舒适 CAN 接线（别误接信息娱乐 CAN 的 Pin4/5）、USB-CAN 抓包与逆向步骤、首次发送判定门槛、12V 常电与低功耗约束 |
+ 
+ ### 平台参考（按系统整理，查资料用）
+ 
