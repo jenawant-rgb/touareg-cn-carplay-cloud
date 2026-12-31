@@ -37,15 +37,19 @@
 
 - `firmware_releases`：组件（仅 `cloudtouareg-agent` /
   `CloudTouaregSense.jar`）、版本、SHA-256、大小、包体（小于 6 MiB）和发布者。
-  由 bootstrap 管理员通过 `POST /api/v1/ota/releases` 上传；PWA 只发起指令。
+  由具有发布权限的管理员通过 `POST /api/admin/firmware-releases` 导入，并且必须
+  通过配置的 OTA Ed25519 公钥验签；车主 PWA 不能上传或选择组件版本。
 - `device_component_versions`：设备上报的两组件版本，PWA 设备列表显示当前版本。
 - `ota_commands`：车辆/设备、组件、目标版本、发布包、一次性指令 ID、
-  幂等键、状态和有效期。首版同时只允许一个进行中的指令。
+  幂等键、状态和有效期。同一设备同一组件只允许一个进行中的指令，因此一个
+  发布集合的两个组件可以排队，由车机按顺序领取，后一个不会越过前一个。
 
-车主（owner）创建指令必须再次提交登录密码；接口：
-`POST /api/v1/vehicles/{vehicleId}/ota/commands`。指令默认 10 分钟有效（60–1800
-秒可配），过期后状态变为 `expired`，不会在车辆之后上线时悄悄补做。同一幂等键
-重复提交返回同一指令，已有其它进行中的指令返回 409。
+车主通过 `GET /api/v1/vehicles/{vehicleId}/ota/available` 只读检测 stable 推荐
+版本，再通过 `POST /api/v1/vehicles/{vehicleId}/ota/update-commands` 请求安装，
+请求中只有设备（以及幂等键），没有任意组件或版本。必须再次提交登录密码。
+服务端按 stable 发布集合与设备实际版本生成最多两个组件指令，默认 10 分钟有效；
+过期后状态变为 `expired`，不会在车辆之后上线时悄悄补做。同一幂等键重复提交
+返回同一组指令。
 
 设备接口只接受有效且未撤销的设备 bearer 令牌：
 

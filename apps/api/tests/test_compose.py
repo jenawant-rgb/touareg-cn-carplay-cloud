@@ -20,6 +20,12 @@ with httpx.Client(base_url="http://127.0.0.1:8787", trust_env=False) as client:
     assert ready.json() == {"ok": True}
     assert os.getuid() == 10001
     assert "<title>云·途锐</title>" in client.get("/").text
+    assert "云·途锐管理后台" in client.get("/admin/").text
+    admin_login = client.post("/api/admin/session", json={
+        "email": "admin@selfhost.local",
+        "password": os.environ["ADMIN_KEY"],
+    })
+    assert admin_login.is_success
     manifest = client.get("/manifest.webmanifest").json()
     assert manifest["name"] == manifest["short_name"] == "云·途锐"
     assert client.get("/api/dashboard").status_code == 401
@@ -54,6 +60,7 @@ def test_container_stack(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
     for key in ("OWNER_KEY", "DEVICE_KEY", "DB_PASS"):
         env[key] = secrets.token_hex(32)
+    env["ADMIN_KEY"] = secrets.token_hex(32)
     env["PUBLIC_ORIGIN"] = "http://127.0.0.1:8787"
     override = tmp_path / "isolated.yaml"
     override.write_text("""services:

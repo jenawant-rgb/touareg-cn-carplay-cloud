@@ -142,16 +142,16 @@ def publish(api_url, package, component, version, access_key="", email="", passw
     api_url = api_url.rstrip("/")
     with httpx.Client(base_url=api_url, timeout=60, trust_env=True) as client:
         if access_key:
-            login = client.post("/api/session", json={"key": access_key})
+            login = client.post("/api/admin/session", json={"key": access_key})
         else:
             login = client.post(
-                "/api/session", json={"email": email, "password": password}
+                "/api/admin/session", json={"email": email, "password": password}
             )
         if login.status_code != 200:
             raise RuntimeError(f"login failed: HTTP {login.status_code}")
         data = Path(package).read_bytes()
         response = client.post(
-            "/api/v1/ota/releases",
+            "/api/admin/firmware-releases",
             params={"component": component, "version": version},
             headers={"Content-Type": "application/octet-stream"},
             content=data,
@@ -183,12 +183,12 @@ def main(argv=None):
     package.add_argument("--private-key", required=True)
     package.add_argument("--output", required=True)
 
-    upload = sub.add_parser("publish", help="log in and upload a signed release to the API")
+    upload = sub.add_parser("publish", help="log in as an administrator and import a signed release")
     upload.add_argument("--api-url", required=True)
     upload.add_argument("--package", required=True)
     upload.add_argument("--component", choices=COMPONENTS, required=True)
     upload.add_argument("--version", required=True)
-    upload.add_argument("--access-key", default="")
+    upload.add_argument("--admin-key", "--access-key", dest="access_key", default="")
     upload.add_argument("--email", default="")
     upload.add_argument("--password", default="")
 

@@ -139,6 +139,7 @@ def host_agent(tmp_path_factory):
     return {
         "binary": _compile_host_agent(work, header),
         "key_path": key_path,
+        "public_key": ota_release.public_hex(key),
         "work": work,
     }
 
@@ -217,6 +218,8 @@ def test_real_agent_tls_claim_versions_and_signed_ota(tmp_path, host_agent):
     app = create_app(
         False, f"sqlite:///{tmp_path}/e2e.db", OWNER, DEVICE,
         public_origin=origin,
+        admin_key="e2e-admin-key-" + "x" * 32,
+        ota_public_keys=[host_agent["public_key"]],
     )
     server, thread = _start_server(
         app, port, tmp_path / "server.pem", tmp_path / "server.key"
@@ -267,18 +270,59 @@ def test_real_agent_tls_claim_versions_and_signed_ota(tmp_path, host_agent):
                 artifact, "cloudtouareg-agent", "0.2.0",
                 host_agent["key_path"], package,
             )
-            released = client.post(
-                "/api/v1/ota/releases",
-                params={"component": "cloudtouareg-agent", "version": "0.2.0"},
-                content=package.read_bytes(),
+            collector = tmp_path / "collector"
+            collector.write_bytes(b"NEW_COLLECTOR_0_2_0")
+            collector_package = tmp_path / "collector.tar"
+            ota_release.make_package(
+                collector, "CloudTouaregSense.jar", "0.2.0",
+                host_agent["key_path"], collector_package,
             )
-            assert released.status_code == 201, released.text
+            with httpx.Client(
+                base_url=origin, verify=str(ca_pem), trust_env=False, timeout=20
+            ) as admin:
+                login = admin.post(
+                    "/api/admin/session",
+                    json={
+                        "email": "admin@selfhost.local",
+                        "password": "e2e-admin-key-" + "x" * 32,
+                    },
+                )
+                assert login.status_code == 200, login.text
+                release_ids = {}
+                for component, data in (
+                    ("cloudtouareg-agent", package.read_bytes()),
+                    ("CloudTouaregSense.jar", collector_package.read_bytes()),
+                ):
+                    released = admin.post(
+                        "/api/admin/firmware-releases",
+                        params={"component": component, "version": "0.2.0"},
+                        content=data,
+                    )
+                    assert released.status_code == 201, released.text
+                    release_ids[component] = released.json()["release"]["id"]
+                created = admin.post(
+                    "/api/admin/release-sets",
+                    json={
+                        "version": "2027.02.1",
+                        "title": "E2E release",
+                        "notes": "Signed OTA end-to-end",
+                        "components": release_ids,
+                    },
+                )
+                assert created.status_code == 201, created.text
+                release_set_id = created.json()["releaseSet"]["id"]
+                for channel in ("beta", "stable"):
+                    published = admin.post(
+                        f"/api/admin/release-sets/{release_set_id}/publish",
+                        json={"channel": channel},
+                    )
+                    assert published.status_code == 200, published.text
             command = client.post(
-                f"/api/v1/vehicles/{vehicle_id}/ota/commands",
+                f"/api/v1/vehicles/{vehicle_id}/ota/update-commands",
                 json={
-                    "password": OWNER, "deviceId": device["id"],
-                    "component": "cloudtouareg-agent", "version": "0.2.0",
-                    "ttlSeconds": 600,
+                    "password": OWNER,
+                    "deviceId": device["id"],
+                    "idempotencyKey": "agent-e2e-update",
                 },
             )
             assert command.status_code == 201, command.text
@@ -291,9 +335,13 @@ def test_real_agent_tls_claim_versions_and_signed_ota(tmp_path, host_agent):
             driving = _run_agent(host_agent["binary"], config)
             assert driving.returncode == 0, (driving.stdout + driving.stderr)[-3000:]
             assert (app_dir / "cloudtouareg-agent").read_bytes() == b"OLD_AGENT"
-            still_delivered = client.get(
-                f"/api/v1/vehicles/{vehicle_id}/ota/commands"
-            ).json()["commands"][0]
+            still_delivered = next(
+                item
+                for item in client.get(
+                    f"/api/v1/vehicles/{vehicle_id}/ota/commands"
+                ).json()["commands"]
+                if item["component"] == "cloudtouareg-agent"
+            )
             assert still_delivered["status"] == "delivered"
             snapshot.write_text(original_snapshot, encoding="utf-8")
             second = _run_agent(host_agent["binary"], config)
@@ -305,7 +353,11 @@ def test_real_agent_tls_claim_versions_and_signed_ota(tmp_path, host_agent):
             states = client.get(
                 f"/api/v1/vehicles/{vehicle_id}/ota/commands"
             ).json()["commands"]
-            assert states[0]["status"] == "applied", states[0]
+            agent_state = next(
+                item for item in states
+                if item["component"] == "cloudtouareg-agent"
+            )
+            assert agent_state["status"] == "applied", agent_state
 
             # Untrusted CA and hostname mismatch must fail before device enrollment.
             claim2 = client.post(

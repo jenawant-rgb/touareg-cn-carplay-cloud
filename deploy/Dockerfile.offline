@@ -4,6 +4,12 @@ COPY apps/api/requirements.txt .
 RUN --mount=type=bind,source=deploy/wheels,target=/wheels pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt && pip check
 COPY apps/api/backend/ apps/api/backend/
 COPY apps/worker/worker.py apps/worker/worker.py
+COPY apps/admin/ apps/admin/
+COPY edge/installer/build_usb.py edge/installer/build_usb.py
+COPY edge/installer/cloudagent_configure.py edge/installer/cloudagent_configure.py
+COPY edge/packages/ edge/packages/
+COPY docs/licenses/ docs/licenses/
+COPY LICENSE LICENSE
 COPY deploy/dist/ apps/web/dist/
 WORKDIR /app/apps/api
 USER 10001:10001

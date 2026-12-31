@@ -2121,6 +2121,65 @@ dialog.historydialog .dialog-body > small { display: block; margin-bottom: 10px;
   text-underline-offset: 3px;
 }
 .ota-settings > small { color: var(--muted); line-height: 1.55; }
+.ota-update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 12px 13px;
+  border: 1px solid #dce8e6;
+  border-radius: 13px;
+  background: #f7fbfa;
+}
+.ota-update-head b { display: block; color: #19373e; font-size: 13px; }
+.ota-update-head small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.small-action {
+  flex: 0 0 auto;
+  width: auto;
+  min-height: 36px;
+  padding: 6px 11px;
+  border: 1px solid #a9cfc7;
+  border-radius: 10px;
+  background: #fff;
+  color: #075e57;
+  font-size: 13px;
+  font-weight: 600;
+}
+.small-action:disabled { opacity: 0.55; }
+.ota-release-notes {
+  display: block;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-left: 3px solid #9bc7be;
+  border-radius: 0 10px 10px 0;
+  background: #f7fbfa;
+  color: #48656b;
+  white-space: pre-wrap;
+}
+.ota-versions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.ota-versions span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 11px;
+  border: 1px solid #e0ecea;
+  border-radius: 11px;
+  background: #f8fbfb;
+}
+.ota-versions small { color: var(--muted); font-size: 11px; }
+.ota-versions b { color: #26434a; font-size: 13px; overflow-wrap: anywhere; }
+.ota-message { display: block; margin-top: 11px; color: #275b56 !important; }
 .ota-form { display: grid; gap: 10px; margin-top: 14px; }
 .ota-form label { margin-top: 0; }
 .ota-form select,

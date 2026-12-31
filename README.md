@@ -90,8 +90,10 @@
 cat > .env <<'EOF'
 OWNER_KEY=使用足够长的随机访问密钥
 DEVICE_KEY=使用另一份32位以上的随机设备密钥
+ADMIN_KEY=使用独立的超长管理后台引导密码
 DB_PASS=数据库密码
 PUBLIC_ORIGIN=https://cloud.example.com
+OTA_PUBLIC_KEYS=官方发布签名公钥的64位十六进制串（多把用逗号分隔）
 EOF
 
 docker compose --env-file .env -f deploy/compose.yaml up -d --build
@@ -100,6 +102,17 @@ docker compose --env-file .env -f deploy/compose.yaml up -d --build
 启动后访问 `http://127.0.0.1:8787`。`OWNER_KEY` 是首个自托管账号的登录密钥；
 `PUBLIC_ORIGIN` 应填写用户实际访问的 HTTPS 地址。地图和 Web Push 可按需配置
 `AMAP_JS_KEY`、`AMAP_JS_SECURITY_CODE`、`VAPID_PRIVATE_KEY` 和 `VAPID_SUBJECT`。
+
+管理后台位于 `/admin/`。首次用 `admin@selfhost.local` 与 `ADMIN_KEY` 登录，
+随后在“管理员”中为每个人创建独立账户，并按支持、发布管理、发布审批或超级
+管理员授予最小权限。管理员会话与车主登录相互独立。
+
+自托管版默认消费已经签名并发布的官方制品：管理后台只接受能通过
+`OTA_PUBLIC_KEYS` 验签的 OTA tar，安装包由服务端从这些已签名的代理与采集器
+组装，不编译代码，也不保存车机长期令牌。安装包使用一次性领取码，默认 72 小时
+有效；生成前需确保 `PUBLIC_ORIGIN`（或单独的 `INSTALL_ORIGIN`）为车机可达的
+HTTPS 源站。`INSTALL_CA_FILE` 可指定包含部署 CA 的 PEM 文件；不指定时使用仓库
+内置的受信根证书束。签名工具见 [tools/ota_release.py](tools/ota_release.py)。
 
 ### 本地运行与测试
 
@@ -132,6 +145,7 @@ DEMO=1 .venv/bin/python -m uvicorn backend.main:app --factory --port 8787
 apps/
   api/                  # FastAPI 后端、租户模型、认证、数据与 OTA APIs
   web/                  # React/Vite PWA
+  admin/                # 独立管理员认证下的轻量管理后台（/admin/）
   worker/               # 持久 Outbox Worker
 edge/
   cloudsense/           # CloudTouaregSense：J9/DSI 低功耗只读采集器
@@ -148,6 +162,7 @@ tools/                  # 验证、发版、备份与诊断工具
 
 - [多租户身份与上线硬化](docs/architecture/saas.md)
 - [车端领取、TLS 与 OTA 执行链](docs/architecture/edge-updates.md)
+- [管理后台、发布通道与服务端安装包](docs/architecture/admin-release.md)
 
 ## 项目状态
 

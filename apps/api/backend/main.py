@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy import (
@@ -64,6 +65,14 @@ from starlette.concurrency import run_in_threadpool
 
 from .notifications import application_server_key, load_vapid, send_web_push
 from .observation import ParkingInterval, analyze
+from .admin_api import install_admin_routes
+from .admin_store import (
+    ADMIN_DB,
+    release_channels,
+    release_set_components,
+    release_sets,
+)
+from .install_package import parse_public_keys
 from .outbox import (
     OPS_DB,
     claim as claim_outbox,
@@ -125,6 +134,7 @@ accounts = Table(
     Column("password_hash", String(255), nullable=False),
     Column("is_bootstrap", Boolean, nullable=False, default=False),
     Column("created_at", BigInteger, nullable=False),
+    Column("disabled_at", BigInteger, nullable=True),
 )
 
 viewer_sessions = Table(
@@ -215,8 +225,9 @@ ota_commands = Table(
 )
 
 Index(
-    "uq_ota_active_device",
+    "uq_ota_active_device_component",
     ota_commands.c.device_id,
+    ota_commands.c.component,
     unique=True,
     sqlite_where=ota_commands.c.status.in_(("pending", "delivered")),
     postgresql_where=ota_commands.c.status.in_(("pending", "delivered")),
@@ -1224,9 +1235,6 @@ class AccountDelete(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
-OTA_COMPONENTS = ("cloudtouareg-agent", "CloudTouaregSense.jar")
-
-
 class ComponentVersionReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: Literal["cloudtouareg-agent", "CloudTouaregSense.jar"]
@@ -1238,14 +1246,11 @@ class VersionReport(BaseModel):
     components: list[ComponentVersionReport] = Field(min_length=1, max_length=2)
 
 
-class OtaCommandCreate(BaseModel):
+class OtaUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     password: str = Field(min_length=1, max_length=256)
     deviceId: str = Field(min_length=1, max_length=64)
-    component: Literal["cloudtouareg-agent", "CloudTouaregSense.jar"]
-    version: str = Field(pattern=r"^\d+(\.\d+){1,3}$", max_length=64)
-    ttlSeconds: int = Field(default=600, ge=60, le=1800)
-    idempotencyKey: str | None = Field(default=None, max_length=80)
+    idempotencyKey: str | None = Field(default=None, max_length=64)
 
 
 class OtaResult(BaseModel):
@@ -1270,12 +1275,20 @@ def create_app(
     vapid_private_key=None,
     vapid_subject="",
     invite_required=False,
+    admin_key="",
+    ota_public_keys=None,
+    install_origin="",
+    install_ca_file="",
 ):
     if not demo and (not owner or len(device) < 32 or owner == device):
         raise RuntimeError(
             "Configure a non-empty OWNER_KEY and a distinct 32+ character DEVICE_KEY"
         )
     engine = create_engine(url or "sqlite://", pool_pre_ping=True)
+    try:
+        ota_public_keys = parse_public_keys(ota_public_keys)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid OTA_PUBLIC_KEYS: {exc}") from exc
     install_tenant_guard(engine, TENANT_TABLE_NAMES)
     maintenance_lock = Lock()
     push_lock = Lock()
@@ -1381,6 +1394,12 @@ def create_app(
                 .first()
             )
             if row is None or row["expires_at"] <= time.time():
+                return None
+            if conn.scalar(
+                select(accounts.c.disabled_at).where(
+                    accounts.c.id == row["account_id"]
+                )
+            ) is not None:
                 return None
             vehicle_id = row["current_vehicle_id"]
             if vehicle_id and not conn.scalar(
@@ -1596,6 +1615,26 @@ def create_app(
                     )
         DB.create_all(engine)
         OPS_DB.create_all(engine)
+        ADMIN_DB.create_all(engine)
+        inspector = inspect(engine)
+        account_columns = {
+            column["name"] for column in inspector.get_columns("accounts")
+        }
+        if "disabled_at" not in account_columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE accounts ADD COLUMN disabled_at BIGINT"))
+        indexes = {item["name"] for item in inspector.get_indexes("ota_commands")}
+        if "uq_ota_active_device" in indexes:
+            with engine.begin() as conn:
+                conn.execute(text("DROP INDEX IF EXISTS uq_ota_active_device"))
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_ota_active_device_component "
+                    "ON ota_commands (device_id, component) "
+                    "WHERE status IN ('pending', 'delivered')"
+                )
+            )
         return legacy, old_owner_password
 
     def seed_bootstrap(old_password_hash):
@@ -1731,6 +1770,7 @@ def create_app(
         public_origin
         or os.getenv("PUBLIC_ORIGIN", "")
     ).rstrip("/")
+    install_origin = (install_origin or public_origin).rstrip("/")
     if vapid_private_key is None:
         vapid_private_key = os.getenv("VAPID_PRIVATE_KEY", "")
     vapid = (
@@ -1776,6 +1816,7 @@ def create_app(
         live_loop = asyncio.get_running_loop()
         legacy, old_password_hash = prepare_schema()
         default_account_id, default_vehicle_id = seed_bootstrap(old_password_hash)
+        admin_context["ensure_bootstrap_admin"]()
         copy_legacy_rows(legacy, default_account_id, default_vehicle_id)
         cleanup_rate_limits(engine)
         with request_scope(default_account_id, default_vehicle_id):
@@ -1796,6 +1837,33 @@ def create_app(
         engine.dispose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    admin_context = install_admin_routes(
+        app,
+        engine,
+        tables={
+            "accounts": accounts,
+            "viewer_sessions": viewer_sessions,
+            "vehicles": vehicles,
+            "vehicle_members": vehicle_members,
+            "devices": devices,
+            "passkeys": passkeys,
+            "firmware_releases": firmware_releases,
+            "device_component_versions": device_component_versions,
+            "ota_commands": ota_commands,
+            "enrollment_codes": enrollment_codes,
+        },
+        encode_password=encode_password,
+        password_matches=password_matches,
+        hash_secret=hash_secret,
+        new_token=new_token,
+        new_enrollment_code=new_enrollment_code,
+        enforce_rate_limit=enforce_rate_limit,
+        admin_key=admin_key,
+        ota_public_keys=ota_public_keys,
+        install_origin=install_origin,
+        install_ca_file=install_ca_file,
+        demo=demo,
+    )
     if demo:
         app.add_middleware(
             TrustedHostMiddleware,
@@ -1917,7 +1985,10 @@ def create_app(
                     .mappings()
                     .first()
                 )
-            if not password_matches(account, data.password):
+            if (
+                not password_matches(account, data.password)
+                or account["disabled_at"] is not None
+            ):
                 raise HTTPException(401)
         elif data.key is not None:
             with engine.connect() as conn:
@@ -1930,7 +2001,10 @@ def create_app(
                     .mappings()
                     .first()
                 )
-            if not password_matches(account, data.key):
+            if (
+                not password_matches(account, data.key)
+                or account["disabled_at"] is not None
+            ):
                 raise HTTPException(401)
         else:
             raise HTTPException(401)
@@ -2556,16 +2630,6 @@ def create_app(
             "outbox": queue,
         }
 
-    def release_view(row):
-        return {
-            "id": row["id"],
-            "component": row["component"],
-            "version": row["version"],
-            "sha256": row["sha256"],
-            "size": row["size"],
-            "createdAt": row["created_at"],
-        }
-
     def command_view(row):
         return {
             "id": row["id"],
@@ -2590,81 +2654,6 @@ def create_app(
                     device_component_versions.c.component == component,
                 )
             )
-
-    @app.post("/api/v1/ota/releases", status_code=201)
-    async def publish_ota_release(
-        req: Request,
-        component: str = Query(...),
-        version: str = Query(...),
-        account_id=Depends(account_required),
-    ):
-        with engine.connect() as conn:
-            bootstrap = conn.scalar(
-                select(accounts.c.is_bootstrap).where(accounts.c.id == account_id)
-            )
-        if not bootstrap:
-            raise HTTPException(403)
-        if component not in OTA_COMPONENTS:
-            raise HTTPException(422, "Unsupported OTA component")
-        if not re.fullmatch(r"\d+(\.\d+){1,3}", version or ""):
-            raise HTTPException(422, "Invalid release version")
-        body = await req.body()
-        if not body:
-            raise HTTPException(422, "Empty OTA package")
-        if len(body) > 6 * 1024 * 1024:
-            raise HTTPException(413, "OTA package too large")
-        now = int(time.time())
-        release_id = str(uuid.uuid4())
-        digest = hashlib.sha256(body).hexdigest()
-        try:
-            with engine.begin() as conn:
-                conn.execute(
-                    firmware_releases.insert().values(
-                        id=release_id,
-                        component=component,
-                        version=version,
-                        sha256=digest,
-                        size=len(body),
-                        artifact=body,
-                        created_by_account_id=account_id,
-                        created_at=now,
-                    )
-                )
-                audit(conn, "ota.release.published", account_id=account_id, detail=release_id)
-        except IntegrityError:
-            raise HTTPException(409, "This component version already exists") from None
-        return {
-            "ok": True,
-            "id": release_id,
-            "component": component,
-            "version": version,
-            "sha256": digest,
-            "size": len(body),
-            "createdAt": now,
-        }
-
-    @app.get("/api/v1/ota/releases")
-    def list_ota_releases(_account_id=Depends(account_required)):
-        with engine.connect() as conn:
-            rows = (
-                conn.execute(
-                    select(
-                        firmware_releases.c.id,
-                        firmware_releases.c.component,
-                        firmware_releases.c.version,
-                        firmware_releases.c.sha256,
-                        firmware_releases.c.size,
-                        firmware_releases.c.created_at,
-                    )
-                    .order_by(
-                        firmware_releases.c.component,
-                        firmware_releases.c.created_at.desc(),
-                    )
-                )
-                .mappings()
-                .all()
-            )
-        return {"releases": [release_view(row) for row in rows]}
 
     @app.post("/api/v1/device/ota/versions")
     def report_device_versions(payload: VersionReport, device=Depends(device_auth)):
@@ -2878,10 +2867,120 @@ def create_app(
             )
         return {"ok": True, "status": payload.status, "serverNow": now}
 
-    @app.post("/api/v1/vehicles/{vehicle_id}/ota/commands", status_code=201)
-    def create_ota_command(
+    def stable_release_bundle(conn):
+        release_set = (
+            conn.execute(
+                select(release_sets)
+                .join(
+                    release_channels,
+                    release_channels.c.release_set_id == release_sets.c.id,
+                )
+                .where(
+                    release_channels.c.channel == "stable",
+                    release_sets.c.status == "published",
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if release_set is None:
+            return None, {}
+        components = conn.execute(
+            select(
+                release_set_components.c.component,
+                firmware_releases.c.id.label("release_id"),
+                firmware_releases.c.version,
+            )
+            .join(
+                firmware_releases,
+                firmware_releases.c.id
+                == release_set_components.c.firmware_release_id,
+            )
+            .where(release_set_components.c.release_set_id == release_set["id"])
+        ).mappings().all()
+        return release_set, {row["component"]: row for row in components}
+
+    @app.get("/api/v1/vehicles/{vehicle_id}/ota/available")
+    def available_ota(vehicle_id: str, account_id=Depends(account_required)):
+        if vehicle_role(account_id, vehicle_id) is None:
+            raise HTTPException(404)
+        with engine.connect() as conn:
+            release_set, components = stable_release_bundle(conn)
+            device_rows = conn.execute(
+                select(devices)
+                .where(
+                    devices.c.vehicle_id == vehicle_id,
+                    devices.c.revoked_at.is_(None),
+                )
+                .order_by(devices.c.created_at)
+            ).mappings().all()
+            versions = (
+                conn.execute(
+                    select(device_component_versions).where(
+                        device_component_versions.c.device_id.in_(
+                            [row["id"] for row in device_rows]
+                        )
+                    )
+                ).mappings().all()
+                if device_rows
+                else []
+            )
+        by_device = {}
+        for item in versions:
+            by_device.setdefault(item["device_id"], {})[item["component"]] = item[
+                "version"
+            ]
+        devices_view = []
+        for device in device_rows:
+            current = by_device.get(device["id"], {})
+            items = []
+            for component in ("cloudtouareg-agent", "CloudTouaregSense.jar"):
+                target = components.get(component)
+                installed = current.get(component)
+                update_available = bool(
+                    target
+                    and (
+                        installed is None
+                        or version_key(target["version"]) > version_key(installed)
+                    )
+                )
+                items.append(
+                    {
+                        "component": component,
+                        "currentVersion": installed,
+                        "targetVersion": target["version"] if target else None,
+                        "updateAvailable": update_available,
+                    }
+                )
+            devices_view.append(
+                {
+                    "id": device["id"],
+                    "name": device["name"],
+                    "lastSeenAt": device["last_seen_at"],
+                    "components": items,
+                    "hasUpdate": any(item["updateAvailable"] for item in items),
+                }
+            )
+        return {
+            "channel": "stable",
+            "releaseSet": (
+                {
+                    "id": release_set["id"],
+                    "version": release_set["version"],
+                    "title": release_set["title"],
+                    "notes": release_set["notes"],
+                    "publishedAt": release_set["published_at"],
+                }
+                if release_set
+                else None
+            ),
+            "devices": devices_view,
+        }
+
+    @app.post("/api/v1/vehicles/{vehicle_id}/ota/update-commands", status_code=201)
+    def request_ota_update(
         vehicle_id: str,
-        payload: OtaCommandCreate,
+        payload: OtaUpdateRequest,
         account_id=Depends(account_required),
     ):
         role = vehicle_role(account_id, vehicle_id)
@@ -2889,114 +2988,131 @@ def create_app(
             raise HTTPException(404)
         if role != "owner":
             raise HTTPException(403)
-        with engine.connect() as conn:
-            account = (
-                conn.execute(select(accounts).where(accounts.c.id == account_id))
-                .mappings()
-                .first()
-            )
-            if not password_matches(account, payload.password):
-                raise HTTPException(400, "Password verification failed")
-            device = (
-                conn.execute(
-                    select(devices).where(
-                        devices.c.id == payload.deviceId,
-                        devices.c.vehicle_id == vehicle_id,
-                    )
+        now = int(time.time())
+        try:
+            with engine.begin() as conn:
+                account = (
+                    conn.execute(select(accounts).where(accounts.c.id == account_id))
+                    .mappings()
+                    .first()
                 )
-                .mappings()
-                .first()
-            )
-            if device is None or device["revoked_at"] is not None:
-                raise HTTPException(404, "Active device not found")
-            release = (
-                conn.execute(
-                    select(firmware_releases.c.id).where(
-                        firmware_releases.c.component == payload.component,
-                        firmware_releases.c.version == payload.version,
-                    )
-                )
-                .mappings()
-                .first()
-            )
-            if release is None:
-                raise HTTPException(404, "Release not found")
-            now = int(time.time())
-            if payload.idempotencyKey:
-                existing = (
+                if not password_matches(account, payload.password):
+                    raise HTTPException(400, "Password verification failed")
+                device = (
                     conn.execute(
-                        select(ota_commands).where(
-                            ota_commands.c.vehicle_id == vehicle_id,
-                            ota_commands.c.idempotency_key
-                            == payload.idempotencyKey,
+                        select(devices).where(
+                            devices.c.id == payload.deviceId,
+                            devices.c.vehicle_id == vehicle_id,
                         )
                     )
                     .mappings()
                     .first()
                 )
-                if existing is not None:
-                    return command_view(existing)
-            active = (
-                conn.execute(
-                    select(ota_commands.c.id).where(
-                        ota_commands.c.device_id == device["id"],
-                        ota_commands.c.status.in_(("pending", "delivered")),
+                if device is None or device["revoked_at"] is not None:
+                    raise HTTPException(404, "Active device not found")
+                release_set, components = stable_release_bundle(conn)
+                if release_set is None:
+                    raise HTTPException(409, "No stable OTA release is available")
+                reported = {
+                    row["component"]: row["version"]
+                    for row in conn.execute(
+                        select(device_component_versions).where(
+                            device_component_versions.c.device_id == device["id"]
+                        )
+                    ).mappings()
+                }
+                commands = []
+                for component in ("cloudtouareg-agent", "CloudTouaregSense.jar"):
+                    target = components.get(component)
+                    if target is None:
+                        continue
+                    installed = reported.get(component)
+                    if installed is not None and version_key(
+                        target["version"]
+                    ) <= version_key(installed):
+                        continue
+                    command_key = (
+                        f"{payload.idempotencyKey}:{component}"
+                        if payload.idempotencyKey
+                        else None
                     )
-                )
-                .scalars()
-                .first()
-            )
-            if active is not None:
-                raise HTTPException(409, "Device already has an active OTA command")
-            reported = conn.scalar(
-                select(device_component_versions.c.version).where(
-                    device_component_versions.c.device_id == device["id"],
-                    device_component_versions.c.component == payload.component,
-                )
-            )
-            if reported is not None and version_key(payload.version) <= version_key(
-                reported
-            ):
-                raise HTTPException(
-                    409,
-                    f"Target version must be newer than reported version {reported}",
-                )
-        command_id = str(uuid.uuid4())
-        try:
-            with engine.begin() as conn:
-                conn.execute(
-                    ota_commands.insert().values(
-                        id=command_id,
-                        vehicle_id=vehicle_id,
-                        device_id=device["id"],
-                        component=payload.component,
-                        target_version=payload.version,
-                        release_id=release["id"],
-                        created_by_account_id=account_id,
-                        idempotency_key=payload.idempotencyKey,
-                        status="pending",
-                        created_at=now,
-                        expires_at=now + payload.ttlSeconds,
-                        reason="",
+                    if command_key:
+                        existing = (
+                            conn.execute(
+                                select(ota_commands).where(
+                                    ota_commands.c.vehicle_id == vehicle_id,
+                                    ota_commands.c.idempotency_key == command_key,
+                                )
+                            )
+                            .mappings()
+                            .first()
+                        )
+                        if existing is not None:
+                            commands.append(command_view(existing))
+                            continue
+                    active = (
+                        conn.execute(
+                            select(ota_commands)
+                            .where(
+                                ota_commands.c.device_id == device["id"],
+                                ota_commands.c.component == component,
+                                ota_commands.c.status.in_(("pending", "delivered")),
+                            )
+                            .order_by(ota_commands.c.created_at.desc())
+                            .limit(1)
+                        )
+                        .mappings()
+                        .first()
                     )
-                )
-                audit(
-                    conn,
-                    "ota.command.created",
-                    account_id=account_id,
-                    vehicle_id=vehicle_id,
-                    detail=command_id,
-                )
-                row = (
+                    if active is not None:
+                        commands.append(command_view(active))
+                        continue
+                    command_id = str(uuid.uuid4())
                     conn.execute(
-                        select(ota_commands).where(ota_commands.c.id == command_id)
+                        ota_commands.insert().values(
+                            id=command_id,
+                            vehicle_id=vehicle_id,
+                            device_id=device["id"],
+                            component=component,
+                            target_version=target["version"],
+                            release_id=target["release_id"],
+                            created_by_account_id=account_id,
+                            idempotency_key=command_key,
+                            status="pending",
+                            created_at=now,
+                            expires_at=now + 600,
+                            reason="",
+                        )
                     )
-                    .mappings()
-                    .first()
-                )
+                    audit(
+                        conn,
+                        "ota.command.created",
+                        account_id=account_id,
+                        vehicle_id=vehicle_id,
+                        detail=command_id,
+                    )
+                    row = (
+                        conn.execute(
+                            select(ota_commands).where(ota_commands.c.id == command_id)
+                        )
+                        .mappings()
+                        .first()
+                    )
+                    commands.append(command_view(row))
+                if not commands:
+                    raise HTTPException(409, "The device already has the latest stable release")
         except IntegrityError:
-            raise HTTPException(409, "Device already has an active OTA command") from None
-        return command_view(row)
+            raise HTTPException(409, "An update command was created concurrently") from None
+        return {
+            "ok": True,
+            "releaseSet": {
+                "id": release_set["id"],
+                "version": release_set["version"],
+                "title": release_set["title"],
+                "notes": release_set["notes"],
+            },
+            "commands": commands,
+        }
 
     @app.get("/api/v1/vehicles/{vehicle_id}/ota/commands")
     def list_ota_commands(vehicle_id: str, account_id=Depends(account_required)):
@@ -5589,6 +5705,15 @@ def create_app(
         finally:
             live_clients.pop(websocket, None)
 
+    admin_dir = REPO_ROOT / "apps/admin"
+    if (admin_dir / "index.html").exists():
+
+        @app.get("/admin", include_in_schema=False)
+        def admin_redirect():
+            return RedirectResponse("/admin/")
+
+        app.mount("/admin", CloudStaticFiles(directory=admin_dir, html=True))
+
     dist = REPO_ROOT / "apps/web/dist"
     if dist.exists():
         app.mount("/", CloudStaticFiles(directory=dist, html=True))
@@ -5611,4 +5736,8 @@ def app():
         os.getenv("VAPID_PRIVATE_KEY", ""),
         os.getenv("VAPID_SUBJECT", ""),
         os.getenv("INVITE_REQUIRED", "") == "1",
+        os.getenv("ADMIN_KEY", ""),
+        os.getenv("OTA_PUBLIC_KEYS", ""),
+        os.getenv("INSTALL_ORIGIN", ""),
+        os.getenv("INSTALL_CA_FILE", ""),
     )

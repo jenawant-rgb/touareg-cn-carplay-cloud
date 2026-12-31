@@ -209,11 +209,14 @@ def test_private_deployment():
                 assert observation["preLockDelivered"] == 1
                 assert c.post("/api/simulation", json={}).status_code in (404, 405)
             with serve(work, db, owner, device) as (c, _):
+                # DB-backed viewer/admin sessions intentionally survive a process
+                # restart; explicit logout, password change and account disable
+                # are the revocation boundaries (covered by API and M4 tests).
                 assert (
                     c.get(
                         "/api/dashboard", headers={"Cookie": "viewer=" + old}
                     ).status_code
-                    == 401
+                    == 200
                 )
                 assert c.post("/api/session", json={"key": owner}).is_success
                 view = c.get("/api/dashboard").json()

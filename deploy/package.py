@@ -12,11 +12,21 @@ files = [
     "deploy/Dockerfile.offline",
     "apps/api/requirements.txt",
     "apps/api/backend/main.py",
+    "apps/api/backend/admin_api.py",
+    "apps/api/backend/admin_store.py",
+    "apps/api/backend/install_package.py",
     "apps/api/backend/notifications.py",
     "apps/api/backend/observation.py",
     "apps/api/backend/outbox.py",
     "apps/api/backend/tenancy.py",
     "apps/worker/worker.py",
+    "apps/admin/index.html",
+    "apps/admin/main.js",
+    "apps/admin/style.css",
+    "edge/installer/build_usb.py",
+    "edge/installer/cloudagent_configure.py",
+    "docs/licenses/THIRD_PARTY_NOTICES.md",
+    "LICENSE",
     "tools/backup_restore.py",
     "tools/ota_release.py",
     "apps/web/package.json",
@@ -49,6 +59,15 @@ files.extend(
         "vw-maskable-512.png",
     )
 )
+for directory in ("edge/packages", "docs/licenses"):
+    for path in sorted((ROOT / directory).rglob("*")):
+        if not path.is_file():
+            continue
+        if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo"):
+            continue
+        relative = path.relative_to(ROOT).as_posix()
+        if relative not in files:
+            files.append(relative)
 with tarfile.open(target, "w:gz") as archive:
     for name in files:
         source = ROOT / name
