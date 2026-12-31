@@ -93,32 +93,29 @@ def public_header(slot1_hex, slot2_hex=None):
     )
 
 
-def make_package(artifact_path, component, version, private_key_path, output_path):
+def sign_package(data, component, version, key):
+    """Sign one component in memory and return (signed_tar_bytes, signature)."""
     if component not in COMPONENTS:
         raise ValueError("unsupported OTA component")
     validate_version(version)
-    artifact_path = Path(artifact_path)
-    data = artifact_path.read_bytes()
     if not data or len(data) > 6 * 1024 * 1024:
         raise ValueError("artifact must be 1 byte to 6 MiB")
-    key = load_private_key(private_key_path)
     version_bytes = (version + "\n").encode()
     manifest = (
         f"{sha256(data)}  {component}\n"
         f"{sha256(version_bytes)}  version.txt\n"
     ).encode()
     signature = (key.sign(manifest).hex() + "\n").encode()
-    output_path = Path(output_path)
-    if output_path.exists():
-        raise ValueError(f"output already exists: {output_path}")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     entries = [
         (component, data),
         ("version.txt", version_bytes),
         ("manifest.sha256", manifest),
         ("manifest.sha256.sig", signature),
     ]
-    with tarfile.open(output_path, "w", format=tarfile.USTAR_FORMAT) as archive:
+    buffer = io.BytesIO()
+    with tarfile.open(
+        fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT
+    ) as archive:
         for name, body in entries:
             info = tarfile.TarInfo(name=name)
             info.size = len(body)
@@ -127,12 +124,25 @@ def make_package(artifact_path, component, version, private_key_path, output_pat
             info.uname = info.gname = ""
             info.mtime = 0
             archive.addfile(info, io.BytesIO(body))
+    return buffer.getvalue(), signature
+
+
+def make_package(artifact_path, component, version, private_key_path, output_path):
+    artifact_path = Path(artifact_path)
+    data = artifact_path.read_bytes()
+    key = load_private_key(private_key_path)
+    package, signature = sign_package(data, component, version, key)
+    output_path = Path(output_path)
+    if output_path.exists():
+        raise ValueError(f"output already exists: {output_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(package)
     output_path.chmod(0o644)
     return {
         "component": component,
         "version": version,
         "output": str(output_path),
-        "sha256": sha256(output_path.read_bytes()),
+        "sha256": sha256(package),
         "signature_sha256": sha256(signature),
         "public_key": public_hex(key),
     }

@@ -1623,6 +1623,20 @@ def create_app(
         if "disabled_at" not in account_columns:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE accounts ADD COLUMN disabled_at BIGINT"))
+        build_columns = {
+            column["name"] for column in inspector.get_columns("build_jobs")
+        }
+        for column_name, ddl in (
+            ("release_version", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("release_title", "VARCHAR(200) NOT NULL DEFAULT ''"),
+        ):
+            if column_name not in build_columns:
+                with engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            f"ALTER TABLE build_jobs ADD COLUMN {column_name} {ddl}"
+                        )
+                    )
         indexes = {item["name"] for item in inspector.get_indexes("ota_commands")}
         if "uq_ota_active_device" in indexes:
             with engine.begin() as conn:

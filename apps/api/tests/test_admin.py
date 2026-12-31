@@ -1,6 +1,7 @@
 """Administrator/release pipeline contracts, independent of owner sessions."""
 
 import io
+import base64
 import re
 import sys
 import time
@@ -13,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
+import backend.admin_api as admin_api_module
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -219,6 +221,12 @@ def test_admin_auth_boundary_rbac_and_audit(tmp_path):
             assert support.post(
                 f"/api/admin/release-sets/{release_set['id']}/yank"
             ).status_code == 403
+            assert support.get("/api/admin/builds").status_code == 403
+            assert approver.post(
+                "/api/admin/builds",
+                json={"sourceRef": "main", "version": "0.3.0"},
+            ).status_code == 403
+            assert manager.get("/api/admin/builds").status_code == 200
             audit = super_client.get("/api/admin/audit").json()["events"]
             actions = {event["action"] for event in audit}
             assert {
@@ -488,3 +496,148 @@ def test_account_disable_reset_and_no_owner_cookie_reuse(tmp_path):
             "/api/session",
             json={"email": "managed-owner@example.com", "password": "new-managed-password"},
         ).is_success
+
+
+def test_github_build_dispatch_signing_callback_and_release(tmp_path, monkeypatch):
+    agent_pkg, agent_pub = signed_package(
+        tmp_path, "cloudtouareg-agent", "0.3.0", b"built-agent-030"
+    )
+    collector_pkg, collector_pub = signed_package(
+        tmp_path, "CloudTouaregSense.jar", "0.3.0", b"built-collector-030"
+    )
+    app = make_app(tmp_path, [agent_pub, collector_pub])
+    callback_token = "callback-token-" + "c" * 40
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/cloud-touareg")
+    monkeypatch.setenv("GITHUB_TOKEN", "github-test-token")
+    monkeypatch.setenv("GITHUB_WORKFLOW_FILE", "release-build.yml")
+    monkeypatch.setenv("GITHUB_WORKFLOW_REF", "main")
+    monkeypatch.setenv("BUILD_CALLBACK_TOKEN", callback_token)
+    dispatched = []
+
+    def fake_resolve(repo, token, ref):
+        assert repo == "example/cloud-touareg"
+        assert token == "github-test-token"
+        assert ref == "main"
+        return "a" * 40
+
+    def fake_dispatch(repo, token, workflow, workflow_ref, inputs):
+        dispatched.append((repo, token, workflow, workflow_ref, inputs))
+
+    monkeypatch.setattr(admin_api_module, "resolve_github_ref", fake_resolve)
+    monkeypatch.setattr(admin_api_module, "dispatch_github_workflow", fake_dispatch)
+    with TestClient(app, base_url="https://testserver") as admin:
+        admin_login(admin, "admin@selfhost.local", ADMIN_KEY)
+        created = admin.post(
+            "/api/admin/builds",
+            json={"sourceRef": "main", "version": "0.3.0", "title": "Built release"},
+        )
+        assert created.status_code == 201, created.text
+        build = created.json()["build"]
+        assert build["status"] == "dispatched"
+        assert build["sourceSha"] == "a" * 40
+        assert len(dispatched) == 1
+        repo, token, workflow, workflow_ref, inputs = dispatched[0]
+        assert repo == "example/cloud-touareg"
+        assert workflow == "release-build.yml" and workflow_ref == "main"
+        assert inputs == {
+            "build_id": build["id"],
+            "source_sha": "a" * 40,
+            "version": "0.3.0",
+            "title": "Built release",
+        }
+
+        callback = {
+            "sourceSha": "a" * 40,
+            "components": [
+                {
+                    "component": "cloudtouareg-agent",
+                    "version": "0.3.0",
+                    "packageBase64": base64.b64encode(agent_pkg).decode(),
+                },
+                {
+                    "component": "CloudTouaregSense.jar",
+                    "version": "0.3.0",
+                    "packageBase64": base64.b64encode(collector_pkg).decode(),
+                },
+            ]
+        }
+        url = f"/api/build-callback/builds/{build['id']}"
+        assert admin.post(url, json=callback).status_code == 401
+        assert admin.post(
+            url, headers={"X-Build-Token": "wrong"}, json=callback
+        ).status_code == 401
+        assert admin.post(
+            url,
+            headers={"X-Build-Token": callback_token},
+            json={**callback, "sourceSha": "b" * 40},
+        ).status_code == 422
+        completed = admin.post(
+            url, headers={"X-Build-Token": callback_token}, json=callback
+        )
+        assert completed.status_code == 200, completed.text
+        release_ids = completed.json()["releaseIds"]
+        assert set(release_ids) == {"cloudtouareg-agent", "CloudTouaregSense.jar"}
+        again = admin.post(
+            url, headers={"X-Build-Token": callback_token}, json=callback
+        )
+        assert again.status_code == 200 and again.json()["idempotent"] is True
+        releases = admin.get("/api/admin/firmware-releases").json()["releases"]
+        assert {(item["component"], item["version"]) for item in releases} == {
+            ("cloudtouareg-agent", "0.3.0"),
+            ("CloudTouaregSense.jar", "0.3.0"),
+        }
+
+        release_set = admin.post(
+            "/api/admin/release-sets",
+            json={
+                "version": "2027.03.1",
+                "title": "Built release",
+                "notes": "From self-hosted runner",
+                "components": release_ids,
+            },
+        )
+        assert release_set.status_code == 201, release_set.text
+        assert admin.post(
+            f"/api/admin/release-sets/{release_set.json()['releaseSet']['id']}/publish",
+            json={"channel": "beta"},
+        ).is_success
+        builds = admin.get("/api/admin/builds").json()
+        assert builds["configuration"]["ready"] is True
+        assert builds["builds"][0]["artifacts"]
+        assert builds["builds"][0]["status"] == "succeeded"
+
+        # A later job may not publish the same component version again.
+        second = admin.post(
+            "/api/admin/builds",
+            json={"sourceRef": "main", "version": "0.3.0"},
+        )
+        assert second.status_code == 201
+        second_id = second.json()["build"]["id"]
+        duplicate = admin.post(
+            f"/api/build-callback/builds/{second_id}",
+            headers={"X-Build-Token": callback_token},
+            json=callback,
+        )
+        assert duplicate.status_code == 409
+        jobs = admin.get("/api/admin/builds").json()["builds"]
+        failed_job = next(item for item in jobs if item["id"] == second_id)
+        assert failed_job["status"] == "failed"
+        assert "already exists" in failed_job["error"]
+
+        # Failure hook records a safe status without requiring admin cookies.
+        third = admin.post(
+            "/api/admin/builds",
+            json={"sourceRef": "main", "version": "0.3.1"},
+        ).json()["build"]
+        failed = admin.post(
+            f"/api/build-callback/builds/{third['id']}/fail",
+            headers={"X-Build-Token": callback_token},
+            json={"error": "QNX toolchain unavailable"},
+        )
+        assert failed.status_code == 200
+        jobs = admin.get("/api/admin/builds").json()["builds"]
+        failed_job = next(item for item in jobs if item["id"] == third["id"])
+        assert failed_job["status"] == "failed"
+        assert failed_job["error"] == "QNX toolchain unavailable"
+        actions = {item["action"] for item in admin.get("/api/admin/audit").json()["events"]}
+        assert {"build.requested", "build.dispatched", "build.completed", "build.failed"} <= actions

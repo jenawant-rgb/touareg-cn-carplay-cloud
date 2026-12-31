@@ -1,0 +1,19 @@
+services:
+  signer:
+    build:
+      context: ..
+      dockerfile: deploy/signer.Dockerfile
+    restart: unless-stopped
+    read_only: true
+    environment:
+      SIGNER_API_TOKEN: ${SIGNER_API_TOKEN:?configure a random SIGNER_API_TOKEN}
+      SIGNER_KEY_FILE: /run/secrets/ota_signing_key
+      PYTHONDONTWRITEBYTECODE: "1"
+    ports:
+      - "127.0.0.1:${SIGNER_PORT:-8789}:8789"
+    secrets:
+      - ota_signing_key
+
+secrets:
+  ota_signing_key:
+    file: ${SIGNER_KEY_FILE:?point SIGNER_KEY_FILE at the PKCS8 Ed25519 private key}

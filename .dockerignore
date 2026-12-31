@@ -1,5 +1,4 @@
 .git
-tools
 apps/api/.venv
 apps/web/node_modules
 **/__pycache__

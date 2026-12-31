@@ -1,0 +1,127 @@
+name: CloudTouareg signed release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Cloud admin build job id
+        required: true
+        type: string
+      source_sha:
+        description: Pinned full Git commit SHA resolved by the admin API
+        required: true
+        type: string
+      version:
+        description: Component version for agent and collector
+        required: true
+        type: string
+      title:
+        description: Human-readable release title
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudtouareg-release-${{ inputs.build_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Optional capability: install QNX 6.6 SDK, JDK 8, Docker and the QNX
+    # toolchain image on this self-hosted runner. Override labels with the
+    # repository variable CLOUD_BUILD_RUNNER_LABELS as a JSON array.
+    runs-on: ${{ fromJSON(vars.CLOUD_BUILD_RUNNER_LABELS || '["self-hosted","linux","x64","cloudtouareg-build"]') }}
+    timeout-minutes: 45
+    env:
+      BUILD_ID: ${{ inputs.build_id }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      VERSION: ${{ inputs.version }}
+      CLOUD_API_ORIGIN: ${{ vars.CLOUD_API_ORIGIN }}
+      CLOUD_SIGNER_URL: ${{ vars.CLOUD_SIGNER_URL }}
+      CLOUD_SIGNER_TOKEN: ${{ secrets.CLOUD_SIGNER_TOKEN }}
+      CLOUD_BUILD_CALLBACK_TOKEN: ${{ secrets.CLOUD_BUILD_CALLBACK_TOKEN }}
+    steps:
+      - name: Validate dispatch inputs and required configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid source_sha"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "Invalid version"; exit 1; }
+          test -n "$CLOUD_API_ORIGIN"
+          test -n "$CLOUD_SIGNER_URL"
+          test -n "$CLOUD_SIGNER_TOKEN"
+          test -n "$CLOUD_BUILD_CALLBACK_TOKEN"
+
+      - name: Check out the administrator-pinned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify checked-out commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - name: Prepare isolated API and PWA test environments
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv apps/api/.venv
+          apps/api/.venv/bin/python -m pip install --upgrade pip
+          apps/api/.venv/bin/python -m pip install -r apps/api/requirements.txt pytest
+          npm ci --prefix apps/web --no-audit --no-fund
+
+      - name: Fetch OTA public key from the separate signing service
+        shell: bash
+        run: |
+          set -euo pipefail
+          apps/api/.venv/bin/python tools/build_pipeline.py fetch-public-key \
+            --signer-url "$CLOUD_SIGNER_URL" \
+            --out "$RUNNER_TEMP/ota_pubkey_provisioned.h"
+
+      - name: Build, test and provision the QNX/J9 artifacts
+        shell: bash
+        env:
+          OTA_PUBKEY_HEADER: ${{ runner.temp }}/ota_pubkey_provisioned.h
+          OTA_REQUIRE_KEY: "1"
+          RELEASE_VERSION: ${{ inputs.version }}
+          JDK8: ${{ vars.CLOUD_JDK8 || '' }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$VERSION" > edge/packages/VW_CT/Update/agent.version
+          printf '%s\n' "$VERSION" > edge/packages/VW_CTS/Update/collector.version
+          if [ -n "$JDK8" ]; then
+            export JDK8
+          fi
+          sh tools/verify.sh --build
+
+      - name: Ask the signing service to sign and publish the build
+        shell: bash
+        run: |
+          set -euo pipefail
+          apps/api/.venv/bin/python tools/build_pipeline.py publish \
+            --api-url "$CLOUD_API_ORIGIN" \
+            --build-id "$BUILD_ID" \
+            --signer-url "$CLOUD_SIGNER_URL" \
+            --version "$VERSION" \
+            --source-sha "$SOURCE_SHA" \
+            --agent edge/packages/VW_CT/Update/cloudtouareg-agent \
+            --collector edge/packages/VW_CTS/Update/CloudTouaregSense.jar
+
+      - name: Report failure to the admin build job
+        if: failure()
+        shell: bash
+        continue-on-error: true
+        run: |
+          if [ -x apps/api/.venv/bin/python ]; then
+            apps/api/.venv/bin/python tools/build_pipeline.py report-failure \
+              --api-url "$CLOUD_API_ORIGIN" \
+              --build-id "$BUILD_ID" \
+              --error "GitHub Actions build job failed"
+          fi

@@ -7,13 +7,20 @@ checked for both account activity and session expiry on every request.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import os
+import re
+import secrets
 import time
 import uuid
 from typing import Literal
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -21,6 +28,8 @@ from .admin_store import (
     admin_audit,
     admin_sessions,
     admin_users,
+    build_artifacts,
+    build_jobs,
     install_packages,
     release_channels,
     release_set_components,
@@ -52,6 +61,8 @@ PERMISSIONS = {
         "catalog.read",
         "catalog.write",
         "catalog.publish.beta",
+        "builds.read",
+        "builds.write",
         "packages.read",
         "packages.write",
         "vehicles.read",
@@ -61,6 +72,7 @@ PERMISSIONS = {
         "catalog.read",
         "catalog.publish.stable",
         "catalog.yank",
+        "builds.read",
         "packages.read",
         "vehicles.read",
         "audit.read",
@@ -75,6 +87,8 @@ PERMISSIONS = {
         "catalog.publish.beta",
         "catalog.publish.stable",
         "catalog.yank",
+        "builds.read",
+        "builds.write",
         "packages.read",
         "packages.write",
         "admins.read",
@@ -134,6 +148,102 @@ class InstallPackageCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     releaseSetId: str | None = Field(default=None, max_length=36)
     expiresHours: int = Field(default=72, ge=1, le=168)
+
+
+class BuildCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sourceRef: str = Field(min_length=1, max_length=160)
+    version: str = Field(pattern=r"^\d+(\.\d+){1,3}$", max_length=64)
+    title: str = Field(default="", max_length=200)
+
+
+class BuildArtifactInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    component: Literal["cloudtouareg-agent", "CloudTouaregSense.jar"]
+    version: str = Field(pattern=r"^\d+(\.\d+){1,3}$", max_length=64)
+    packageBase64: str = Field(min_length=4, max_length=8_500_000)
+
+
+class BuildCallback(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sourceSha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    components: list[BuildArtifactInput] = Field(min_length=2, max_length=2)
+
+
+class BuildFailure(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    error: str = Field(min_length=1, max_length=1000)
+
+
+class GitHubPipelineError(RuntimeError):
+    """Safe, token-free error raised for an administrator-facing GitHub failure."""
+
+
+def resolve_github_ref(repo: str, token: str, ref: str) -> str:
+    url = f"https://api.github.com/repos/{repo}/commits/{quote(ref, safe='')}"
+    try:
+        response = httpx.get(
+            url,
+            headers={
+                "Authorization": "Bearer " + token,
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            timeout=20,
+            follow_redirects=False,
+        )
+    except httpx.HTTPError as exc:
+        raise GitHubPipelineError("GitHub commit lookup failed") from exc
+    if response.status_code in (404, 422):
+        raise GitHubPipelineError("GitHub ref was not found")
+    if response.status_code in (401, 403):
+        raise GitHubPipelineError("GitHub authentication or permission was rejected")
+    if response.status_code != 200:
+        raise GitHubPipelineError(
+            f"GitHub commit lookup failed (HTTP {response.status_code})"
+        )
+    try:
+        sha = str(response.json()["sha"]).lower()
+    except (ValueError, KeyError, TypeError) as exc:
+        raise GitHubPipelineError("GitHub returned an invalid commit") from exc
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise GitHubPipelineError("GitHub returned an invalid commit SHA")
+    return sha
+
+
+def dispatch_github_workflow(
+    repo: str,
+    token: str,
+    workflow: str,
+    workflow_ref: str,
+    inputs: dict[str, str],
+) -> None:
+    url = (
+        f"https://api.github.com/repos/{repo}/actions/workflows/"
+        f"{quote(workflow, safe='')}/dispatches"
+    )
+    try:
+        response = httpx.post(
+            url,
+            headers={
+                "Authorization": "Bearer " + token,
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json={"ref": workflow_ref, "inputs": inputs},
+            timeout=20,
+            follow_redirects=False,
+        )
+    except httpx.HTTPError as exc:
+        raise GitHubPipelineError("GitHub workflow dispatch failed") from exc
+    if response.status_code in (401, 403):
+        raise GitHubPipelineError("GitHub authentication or permission was rejected")
+    if response.status_code == 404:
+        raise GitHubPipelineError("GitHub workflow was not found")
+    if response.status_code != 204:
+        raise GitHubPipelineError(
+            f"GitHub workflow dispatch failed (HTTP {response.status_code})"
+        )
 
 
 def install_admin_routes(
@@ -1516,6 +1626,395 @@ def install_admin_routes(
                 raise HTTPException(404)
             conn.execute(delete(admin_sessions).where(admin_sessions.c.admin_id == admin_id))
             admin_audit_write(conn, admin, "admin.disabled", "admin", admin_id, req)
+        return {"ok": True}
+
+    # ---- Optional self-hosted GitHub build pipeline ----------------------
+
+    def github_settings():
+        repo = os.getenv("GITHUB_REPOSITORY", "").strip()
+        token = os.getenv("GITHUB_TOKEN", "").strip()
+        workflow = os.getenv("GITHUB_WORKFLOW_FILE", "release-build.yml").strip()
+        workflow_ref = os.getenv("GITHUB_WORKFLOW_REF", "main").strip()
+        callback_token = os.getenv("BUILD_CALLBACK_TOKEN", "").strip()
+        ready = bool(
+            repo
+            and "/" in repo
+            and token
+            and workflow
+            and workflow_ref
+            and len(callback_token) >= 32
+        )
+        return {
+            "repo": repo,
+            "token": token,
+            "workflow": workflow,
+            "workflow_ref": workflow_ref,
+            "callback_ready": len(callback_token) >= 32,
+            "ready": ready,
+        }
+
+    def build_view(row, artifacts):
+        return {
+            "id": row["id"],
+            "sourceRepo": row["source_repo"],
+            "sourceRef": row["source_ref"],
+            "sourceSha": row["source_sha"],
+            "workflow": row["workflow"],
+            "version": row["release_version"],
+            "title": row["release_title"],
+            "status": row["status"],
+            "error": row["error"],
+            "requestedByAdminId": row["requested_by_admin_id"],
+            "createdAt": row["created_at"],
+            "startedAt": row["started_at"],
+            "finishedAt": row["finished_at"],
+            "artifacts": artifacts,
+        }
+
+    def build_rows(conn, build_id=None):
+        statement = select(build_jobs).order_by(build_jobs.c.created_at.desc()).limit(50)
+        if build_id is not None:
+            statement = statement.where(build_jobs.c.id == build_id)
+        jobs = conn.execute(statement).mappings().all()
+        if not jobs:
+            return []
+        ids = [row["id"] for row in jobs]
+        artifacts = conn.execute(
+            select(
+                build_artifacts.c.build_id,
+                build_artifacts.c.component,
+                build_artifacts.c.version,
+                build_artifacts.c.sha256,
+                build_artifacts.c.size,
+                build_artifacts.c.created_at,
+            )
+            .where(build_artifacts.c.build_id.in_(ids))
+            .order_by(build_artifacts.c.component)
+        ).mappings().all()
+        by_build = {}
+        for item in artifacts:
+            by_build.setdefault(item["build_id"], []).append(
+                {
+                    "component": item["component"],
+                    "version": item["version"],
+                    "sha256": item["sha256"],
+                    "size": item["size"],
+                    "createdAt": item["created_at"],
+                }
+            )
+        return [build_view(row, by_build.get(row["id"], [])) for row in jobs]
+
+    @admin_router.get("/builds")
+    def admin_builds(admin=Depends(require("builds.read"))):
+        configuration = github_settings()
+        with engine.connect() as conn:
+            builds = build_rows(conn)
+        return {
+            "builds": builds,
+            "configuration": {
+                "repository": configuration["repo"] or None,
+                "workflow": configuration["workflow"],
+                "workflowRef": configuration["workflow_ref"],
+                "callbackReady": configuration["callback_ready"],
+                "ready": configuration["ready"],
+            },
+        }
+
+    @admin_router.post("/builds", status_code=201)
+    def admin_create_build(
+        payload: BuildCreate,
+        req: Request,
+        admin=Depends(require("builds.write")),
+    ):
+        configuration = github_settings()
+        if not configuration["ready"]:
+            raise HTTPException(
+                503,
+                "Configure GITHUB_REPOSITORY, GITHUB_TOKEN, workflow settings and BUILD_CALLBACK_TOKEN first",
+            )
+        source_ref = payload.sourceRef.strip()
+        if (
+            not source_ref
+            or any(ord(ch) < 33 for ch in source_ref)
+            or len(source_ref) > 160
+        ):
+            raise HTTPException(422, "Invalid source ref")
+        now = stamp()
+        build_id = str(uuid.uuid4())
+        with engine.begin() as conn:
+            conn.execute(
+                build_jobs.insert().values(
+                    id=build_id,
+                    source_repo=configuration["repo"],
+                    source_ref=source_ref,
+                    source_sha=None,
+                    workflow=configuration["workflow"],
+                    release_version=payload.version,
+                    release_title=payload.title.strip(),
+                    status="queued",
+                    requested_by_admin_id=admin["id"],
+                    created_at=now,
+                    error="",
+                )
+            )
+            admin_audit_write(
+                conn,
+                admin,
+                "build.requested",
+                "build",
+                build_id,
+                req,
+                f"version={payload.version} ref={source_ref}",
+            )
+        try:
+            source_sha = resolve_github_ref(
+                configuration["repo"], configuration["token"], source_ref
+            )
+            with engine.begin() as conn:
+                conn.execute(
+                    update(build_jobs)
+                    .where(build_jobs.c.id == build_id)
+                    .values(
+                        source_sha=source_sha,
+                        status="dispatched",
+                        started_at=now,
+                    )
+                )
+            dispatch_github_workflow(
+                configuration["repo"],
+                configuration["token"],
+                configuration["workflow"],
+                configuration["workflow_ref"],
+                {
+                    "build_id": build_id,
+                    "source_sha": source_sha,
+                    "version": payload.version,
+                    "title": payload.title.strip(),
+                },
+            )
+        except GitHubPipelineError as exc:
+            with engine.begin() as conn:
+                conn.execute(
+                    update(build_jobs)
+                    .where(build_jobs.c.id == build_id)
+                    .values(
+                        status="failed",
+                        finished_at=stamp(),
+                        error=str(exc)[:1000],
+                    )
+                )
+                admin_audit_write(
+                    conn,
+                    admin,
+                    "build.dispatch_failed",
+                    "build",
+                    build_id,
+                    req,
+                    str(exc),
+                )
+            code = 422 if "not found" in str(exc).lower() else 502
+            raise HTTPException(code, str(exc)) from None
+        with engine.begin() as conn:
+            admin_audit_write(
+                conn,
+                admin,
+                "build.dispatched",
+                "build",
+                build_id,
+                req,
+                f"source_sha={source_sha}",
+            )
+        with engine.connect() as conn:
+            result = build_rows(conn, build_id)[0]
+        return {"ok": True, "build": result}
+
+    def require_build_callback_token(provided):
+        expected = os.getenv("BUILD_CALLBACK_TOKEN", "").strip()
+        if len(expected) < 32:
+            raise HTTPException(503, "Build callback is not configured")
+        if not provided or not secrets.compare_digest(provided, expected):
+            raise HTTPException(401, "Invalid build callback token")
+
+    @public_router.post("/api/build-callback/builds/{build_id}")
+    async def complete_build(
+        build_id: str,
+        req: Request,
+        x_build_token: str = Header(default="", alias="X-Build-Token"),
+    ):
+        require_build_callback_token(x_build_token)
+        if not keys:
+            raise HTTPException(503, "OTA_PUBLIC_KEYS is not configured")
+        body = await req.body()
+        if len(body) > 18 * 1024 * 1024:
+            raise HTTPException(413, "Build callback is too large")
+        try:
+            payload = BuildCallback.model_validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, "Invalid build callback payload") from None
+        with engine.connect() as conn:
+            job = (
+                conn.execute(
+                    select(build_jobs).where(build_jobs.c.id == build_id)
+                )
+                .mappings()
+                .first()
+            )
+        if job is None:
+            raise HTTPException(404)
+        by_component = {item.component: item for item in payload.components}
+        if set(by_component) != set(COMPONENTS):
+            raise HTTPException(422, "Both OTA components are required")
+        if payload.sourceSha != job["source_sha"]:
+            raise HTTPException(422, "Build source SHA does not match the pinned commit")
+        if any(item.version != job["release_version"] for item in payload.components):
+            raise HTTPException(422, "Component version does not match the build")
+        decoded = {}
+        for component, item in by_component.items():
+            try:
+                package = base64.b64decode(item.packageBase64, validate=True)
+                verify_signed_package(package, component, item.version, keys)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(422, f"Signed build artifact rejected: {exc}") from None
+            decoded[component] = package
+        with engine.connect() as conn:
+            existing_artifacts = conn.execute(
+                select(build_artifacts).where(build_artifacts.c.build_id == build_id)
+            ).mappings().all()
+            existing_releases = conn.execute(
+                select(firmware_releases.c.id, firmware_releases.c.component).where(
+                    firmware_releases.c.component.in_(COMPONENTS),
+                    firmware_releases.c.version == job["release_version"],
+                )
+            ).mappings().all()
+        if job["status"] == "succeeded":
+            existing_hashes = {
+                item["component"]: item["sha256"] for item in existing_artifacts
+            }
+            new_hashes = {
+                component: hashlib.sha256(package).hexdigest()
+                for component, package in decoded.items()
+            }
+            if existing_hashes == new_hashes:
+                return {
+                    "ok": True,
+                    "idempotent": True,
+                    "buildId": build_id,
+                    "releaseIds": {
+                        item["component"]: item["id"] for item in existing_releases
+                    },
+                }
+            raise HTTPException(409, "Build already completed with different artifacts")
+        if job["status"] not in ("dispatched", "running"):
+            raise HTTPException(409, "Build is not accepting artifacts")
+        now = stamp()
+        try:
+            with engine.begin() as conn:
+                release_ids = {}
+                for component in COMPONENTS:
+                    package = decoded[component]
+                    digest = hashlib.sha256(package).hexdigest()
+                    artifact_id = str(uuid.uuid4())
+                    release_id = str(uuid.uuid4())
+                    conn.execute(
+                        build_artifacts.insert().values(
+                            id=artifact_id,
+                            build_id=build_id,
+                            component=component,
+                            version=job["release_version"],
+                            sha256=digest,
+                            size=len(package),
+                            artifact=package,
+                            created_at=now,
+                        )
+                    )
+                    conn.execute(
+                        firmware_releases.insert().values(
+                            id=release_id,
+                            component=component,
+                            version=job["release_version"],
+                            sha256=digest,
+                            size=len(package),
+                            artifact=package,
+                            created_by_account_id=job["requested_by_admin_id"],
+                            created_at=now,
+                        )
+                    )
+                    release_ids[component] = release_id
+                conn.execute(
+                    update(build_jobs)
+                    .where(build_jobs.c.id == build_id)
+                    .values(status="succeeded", finished_at=now, error="")
+                )
+                admin_audit_write(
+                    conn,
+                    {"id": job["requested_by_admin_id"]},
+                    "build.completed",
+                    "build",
+                    build_id,
+                    req,
+                    "components=" + ",".join(COMPONENTS),
+                )
+        except IntegrityError:
+            with engine.begin() as conn:
+                conn.execute(
+                    update(build_jobs)
+                    .where(build_jobs.c.id == build_id)
+                    .values(
+                        status="failed",
+                        finished_at=stamp(),
+                        error="A component version already exists",
+                    )
+                )
+            raise HTTPException(
+                409, "A component version already exists; bump the build version"
+            ) from None
+        return {
+            "ok": True,
+            "buildId": build_id,
+            "releaseIds": release_ids,
+        }
+
+    @public_router.post("/api/build-callback/builds/{build_id}/fail")
+    async def fail_build(
+        build_id: str,
+        req: Request,
+        x_build_token: str = Header(default="", alias="X-Build-Token"),
+    ):
+        require_build_callback_token(x_build_token)
+        body = await req.body()
+        if len(body) > 8192:
+            raise HTTPException(413, "Build failure callback is too large")
+        try:
+            payload = BuildFailure.model_validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, "Invalid build failure payload") from None
+        now = stamp()
+        with engine.begin() as conn:
+            job = (
+                conn.execute(
+                    select(build_jobs).where(build_jobs.c.id == build_id)
+                )
+                .mappings()
+                .first()
+            )
+            if job is None:
+                raise HTTPException(404)
+            if job["status"] == "succeeded":
+                raise HTTPException(409, "A completed build cannot be failed")
+            conn.execute(
+                update(build_jobs)
+                .where(build_jobs.c.id == build_id)
+                .values(status="failed", finished_at=now, error=payload.error)
+            )
+            admin_audit_write(
+                conn,
+                {"id": job["requested_by_admin_id"]},
+                "build.failed",
+                "build",
+                build_id,
+                req,
+                payload.error[:500],
+            )
         return {"ok": True}
 
     app.include_router(admin_router)

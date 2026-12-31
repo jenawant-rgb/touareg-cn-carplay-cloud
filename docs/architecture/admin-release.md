@@ -1,6 +1,6 @@
 # 管理后台、发布通道与服务端安装包
 
-本文记录已落地的管理员/发布主流程，以及后续接入独立构建 Runner 与签名服务时
+本文记录管理员/发布主流程，以及可选的自托管构建 Runner 与独立签名服务及其
 必须保持的边界。实现代码位于：
 
 - `apps/api/backend/admin_store.py`：管理员、会话、审计、构建/发布/安装包表；
@@ -85,16 +85,78 @@
 - `INSTALL_CA_FILE`：可选。PEM CA 证书束的服务器路径。自建 CA 部署必须配置
   部署根证书；未配置时使用仓库内置的受信 CA 束。
 
-## 4. 当前未包含的后续能力
+## 4. 可选的自托管 GitHub 构建 Runner
 
-以下两项已确认架构，但尚未在本仓库实现为可运行的自动流程：
+`.github/workflows/release-build.yml` 是可选工作流，只接受 `workflow_dispatch`。
+它不监听 pull request，Runner 应只服务可信仓库，并建议使用临时/专用机器。
+Runner 需要预先安装并验证：
 
-- **可选自托管 GitHub Actions Runner**：从指定仓库/ref 构建，固定到 commit SHA，
-  生成制品与构建报告，先进入 beta；
-- **独立签名服务**：持有 Ed25519 私钥并提供受鉴权的签名接口；私钥不能进入
-  API、管理后台、数据库或构建日志。
+- QNX 6.6 SDK；`QNX_TARGET` 可用；
+- QNX 构建镜像 `touareg-qnx-build:local` 与 Docker；
+- JDK 8；通过仓库变量 `CLOUD_JDK8` 指定，或让 Runner 的 `JDK8` 环境变量可用；
+- Python 3、Node.js/npm（工作流会建立隔离的 API venv 并执行 `npm ci`）。
+- 宿主 C 编译器（`cc`；`tools/verify.sh` 会运行宿主端 updater/agent 校验）。
 
-在接入这两项前，自托管实例按本文件第 2、3 节消费管理员导入的已签名官方制品。
-后续接入时必须继续使用 `firmware_releases` / `release_sets` / `release_channels`
-的不可覆盖、beta→stable、审批与 yank 语义，不得把构建脚本或签名私钥放进 API
-容器，也不得让每个安装包触发一次代码构建。
+管理后台的“构建”页面可选择 GitHub 分支、tag 或 ref。API 先通过 GitHub API
+把它解析为完整 commit SHA，再派发工作流：
+
+1. Runner 只 checkout 管理员已固定的 SHA，并再次核对 `git rev-parse HEAD`；
+2. 从独立签名服务读取公钥，生成 `OTA_PUBKEY_HEADER`，要求 agent 内置该公钥
+   （`OTA_REQUIRE_KEY=1`），因此 OTA 验签不依赖关闭校验的“测试构建”；
+3. 写入本次组件版本，执行 `sh tools/verify.sh --build`，完成测试、QNX/J9 构建
+   与静态检查；
+4. 把两个原始组件发送给独立签名服务，拿到已签名 OTA tar；
+5. 用 `BUILD_CALLBACK_TOKEN` 调用
+   `POST /api/build-callback/builds/{buildId}`，API 再按 `OTA_PUBLIC_KEYS`
+   验签、核对回调中的 commit SHA 与管理后台固定值一致后保存制品和组件版本；
+6. 管理员在“版本与通道”把新组件加入发布集合，先发布 beta，再由发布审批角色
+   批准 stable。Runner 不会自动把任何版本推到 stable。
+
+需要的云 API 环境变量：
+
+- `GITHUB_REPOSITORY`：`owner/repo`；
+- `GITHUB_TOKEN`：细粒度 token，至少具有 Contents read 与 Actions write；
+- `GITHUB_WORKFLOW_FILE`：默认 `release-build.yml`；
+- `GITHUB_WORKFLOW_REF`：工作流文件所在分支，默认 `main`；
+- `BUILD_CALLBACK_TOKEN`：至少 32 字符的随机令牌，只用于 Runner 回调。
+
+GitHub 仓库配置：
+
+- 变量 `CLOUD_API_ORIGIN`：云 API 的 HTTPS 源站；
+- 变量 `CLOUD_SIGNER_URL`：Runner 可达的签名服务 HTTPS 或内网地址；
+- 变量 `CLOUD_JDK8`：Runner 上 JDK 8 路径；
+- 可选变量 `CLOUD_BUILD_RUNNER_LABELS`：JSON 数组，默认
+  `["self-hosted","linux","x64","cloudtouareg-build"]`；
+- 秘密 `CLOUD_SIGNER_TOKEN`：与签名服务 `SIGNER_API_TOKEN` 相同；
+- 秘密 `CLOUD_BUILD_CALLBACK_TOKEN`：与 API `BUILD_CALLBACK_TOKEN` 相同。
+
+不配置这些变量时，构建页面会显示未就绪，管理员仍可通过第 2 节导入已签名官方
+制品；自托管部署默认不需要 Runner。
+
+## 5. 独立的 OTA 签名服务
+
+`apps/signer/` 是独立 FastAPI 服务，默认端口 8789。它只加载
+`SIGNER_KEY_FILE` 指向的 PKCS#8 Ed25519 私钥，并要求长度至少 32 的
+`SIGNER_API_TOKEN`。接口：
+
+- `GET /health`：返回公钥和指纹，不返回私钥；
+- `POST /v1/sign`：Bearer 认证，接收组件、版本和原始组件 base64，返回已签名
+  OTA tar 的 base64、包哈希与公钥。
+
+私钥文件应放在仓库外，宿主权限建议 600。服务不访问数据库、不保存构件，也不
+写访问日志。启动方式：
+
+```sh
+tools/ota_release.py keygen --private-key /secure/ota-key.pem \
+  --public-key-out /secure/ota-key.pub
+export SIGNER_API_TOKEN="$(openssl rand -hex 32)"
+export SIGNER_KEY_FILE=/secure/ota-key.pem
+docker compose --env-file .env -f deploy/compose.yaml \
+  -f deploy/compose.signer.yaml up -d --build signer
+```
+
+签名服务默认只绑定 `127.0.0.1:8789`。若 Runner 不在同机，需在内网或受控
+反向代理后提供 HTTPS，并只允许 Runner 访问；不要把签名服务直接暴露到公网。
+自托管 API 的 `OTA_PUBLIC_KEYS` 必须包含该服务的公钥，否则签名结果不会被
+`/api/build-callback/builds/{buildId}` 接受。用于真实车辆的构建必须使用正式
+签名服务；本地合成测试密钥和生产私钥绝不能混用。

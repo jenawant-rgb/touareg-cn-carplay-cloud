@@ -15,6 +15,7 @@ const views = [
   ["accounts", "车主账户", "accounts.read", "创建、禁用与重置车主账户"],
   ["vehicles", "车辆与设备", "vehicles.read", "领取码、车机与安装包"],
   ["releases", "版本与通道", "catalog.read", "签名制品、候选版本与 stable"],
+  ["builds", "构建", "builds.read", "可选的自托管 GitHub Runner"],
   ["packages", "安装包", "packages.read", "管理员生成的一次性下载包"],
   ["audit", "操作审计", "audit.read", "管理员敏感操作记录"],
   ["admins", "管理员", "admins.read", "独立后台账户与角色"],
@@ -39,6 +40,11 @@ const statusLabels = {
   rejected: "已拒绝",
   failed: "失败",
   expired: "已过期",
+  queued: "已排队",
+  dispatched: "已派发",
+  running: "构建中",
+  succeeded: "构建成功",
+  failed: "构建失败",
 };
 
 const esc = (value) =>
@@ -233,6 +239,8 @@ function renderView() {
       return renderVehicles();
     case "releases":
       return renderReleases();
+    case "builds":
+      return renderBuilds();
     case "packages":
       return renderPackages();
     case "audit":
@@ -505,6 +513,45 @@ function renderReleases() {
     </section>`;
 }
 
+function renderBuilds() {
+  const builds = S.data.builds?.builds || [];
+  const configuration = S.data.builds?.configuration || {};
+  const rows = builds
+    .map(
+      (item) => `<div class="row-card">
+        <div class="row-card-top"><div>
+          <h3>${esc(item.version || "未指定版本")} ${item.title ? "· " + esc(item.title) : ""}</h3>
+          <p>${esc(item.sourceRef)} → <span class="mono">${esc(item.sourceSha ? item.sourceSha.slice(0, 12) + "…" : "等待解析")}</span></p>
+        </div>
+        <div>${pill(statusLabels[item.status] || item.status, item.status === "succeeded" ? "green" : item.status === "failed" ? "red" : "amber")}</div></div>
+        ${item.artifacts?.length ? `<p>${item.artifacts.map((artifact) => `${esc(componentLabels[artifact.component] || artifact.component)} ${esc(artifact.version)} · ${esc(artifact.sha256.slice(0, 12))}…`).join("<br />")}</p>` : ""}
+        ${item.error ? `<p style="color:#9d2f2f">${esc(item.error)}</p>` : ""}
+        <p>请求 ${fmtTime(item.createdAt)} · 构建 ${fmtTime(item.startedAt)} · 完成 ${fmtTime(item.finishedAt)}</p>
+      </div>`,
+    )
+    .join("");
+  return `
+    <section class="panel">
+      <div class="panel-head"><div><h2>构建 Runner 配置</h2><p>自托管 Runner 是可选能力；未配置时仍可由管理员导入已签名官方制品并生成安装包。</p></div></div>
+      <dl class="kv">
+        <dt>GitHub 仓库</dt><dd>${esc(configuration.repository || "未配置 GITHUB_REPOSITORY")}</dd>
+        <dt>工作流</dt><dd>${esc(configuration.workflow || "—")} <span class="mono">@ ${esc(configuration.workflowRef || "—")}</span></dd>
+        <dt>状态</dt><dd>${configuration.ready ? pill("可派发", "green") : pill("未配置或回调令牌缺失", "amber")}</dd>
+      </dl>
+      ${can("builds.write") ? `<form data-form="build-create" class="form-grid section-gap">
+        <label class="field"><span>GitHub 分支、tag 或 ref</span><input name="sourceRef" value="main" maxlength="160" required /></label>
+        <label class="field"><span>组件版本</span><input name="version" placeholder="例如 0.3.0" pattern="\\d+(\\.\\d+){1,3}" required /></label>
+        <label class="field wide"><span>版本标题</span><input name="title" maxlength="200" /></label>
+        <div class="wide actions"><button class="btn primary" type="submit" ${configuration.ready ? "" : "disabled"}>固定 commit SHA 并派发构建</button></div>
+      </form>
+      <p class="helper section-gap">服务端先把 ref 解析为完整 commit SHA，再派发工作流。构建成功后，两个已签名组件会进入“版本与通道”，需要管理员另行创建发布集合并走 beta → stable。</p>` : ""}
+    </section>
+    <section class="panel">
+      <div class="panel-head"><div><h2>构建任务</h2><p>Runner 构建、QNX/J9 检查、独立签名和回调发布的状态。</p></div></div>
+      <div class="list">${rows || `<div class="empty">还没有构建任务</div>`}</div>
+    </section>`;
+}
+
 function renderPackages() {
   const packages = S.data.packages?.packages || [];
   const rows = packages
@@ -607,6 +654,8 @@ async function loadView(view = S.view, { keepNotice = false } = {}) {
     } else if (view === "releases") {
       const [releases, releaseSets] = await Promise.all([api("firmware-releases"), api("release-sets")]);
       S.data = { releases, releaseSets };
+    } else if (view === "builds") {
+      S.data = { builds: await api("builds") };
     } else if (view === "packages") {
       S.data = { packages: await api("install-packages") };
     } else if (view === "audit") {
@@ -771,6 +820,17 @@ document.addEventListener("submit", async (event) => {
       });
       showNotice("发布集合草稿已创建。", "good");
       await loadView("releases", { keepNotice: true });
+    } else if (action === "build-create") {
+      const result = await api("builds", "POST", {
+        sourceRef: values.get("sourceRef"),
+        version: values.get("version"),
+        title: values.get("title") || "",
+      });
+      showNotice(
+        `构建已派发，commit ${result.build?.sourceSha || ""}。Runner 完成后可回到“版本与通道”创建发布集合。`,
+        "good",
+      );
+      await loadView("builds", { keepNotice: true });
     } else if (action === "admin-create") {
       await api("admins", "POST", {
         email: values.get("email"),

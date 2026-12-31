@@ -28,6 +28,9 @@ fi
 echo "=== API tests ==="
 (cd apps/api && "$PY" -m pytest -q tests)
 
+echo "=== Signer service tests ==="
+(cd apps/signer && "$PY" -m pytest -q tests)
+
 echo "=== PWA tests + build ==="
 (cd apps/web && npm test && npm run build)
 

@@ -114,6 +114,27 @@ docker compose --env-file .env -f deploy/compose.yaml up -d --build
 HTTPS 源站。`INSTALL_CA_FILE` 可指定包含部署 CA 的 PEM 文件；不指定时使用仓库
 内置的受信根证书束。签名工具见 [tools/ota_release.py](tools/ota_release.py)。
 
+### 可选：自托管构建 Runner 与独立签名服务
+
+自托管部署默认不需要构建机。需要从 GitHub 在线构建时，可启用
+[.github/workflows/release-build.yml](.github/workflows/release-build.yml)：
+
+- Runner 需要 QNX 6.6 SDK、QNX 构建镜像、Docker、JDK 8、Python 3、npm 和 C
+  编译器（`cc`，用于宿主侧校验）；默认
+  labels 为 `self-hosted,linux,x64,cloudtouareg-build`，可用仓库变量
+  `CLOUD_BUILD_RUNNER_LABELS` 覆盖；
+- API 配置 `GITHUB_REPOSITORY`、`GITHUB_TOKEN`、`BUILD_CALLBACK_TOKEN`
+  （以及可选的 `GITHUB_WORKFLOW_FILE`、`GITHUB_WORKFLOW_REF`）；
+- GitHub 仓库配置变量 `CLOUD_API_ORIGIN`、`CLOUD_SIGNER_URL`、`CLOUD_JDK8`，以及
+  秘密 `CLOUD_SIGNER_TOKEN`、`CLOUD_BUILD_CALLBACK_TOKEN`；
+- 管理后台选择分支/tag 后，服务端先固定完整 commit SHA 再派发；Runner 构建并
+  调用独立签名服务，签名结果回调后才成为可管理发布集合的组件版本。
+
+独立签名服务位于 [apps/signer](apps/signer/README.md)，通过
+`deploy/compose.signer.yaml` 以可选容器启动。私钥由 `SIGNER_KEY_FILE` 指向仓库
+外文件，API、管理后台和构建日志永远不接触私钥。具体步骤和全部变量见
+[管理后台、发布通道与服务端安装包](docs/architecture/admin-release.md)。
+
 ### 本地运行与测试
 
 ```sh
@@ -146,6 +167,7 @@ apps/
   api/                  # FastAPI 后端、租户模型、认证、数据与 OTA APIs
   web/                  # React/Vite PWA
   admin/                # 独立管理员认证下的轻量管理后台（/admin/）
+  signer/               # 可选、独立的 OTA 签名服务（私钥在仓库外）
   worker/               # 持久 Outbox Worker
 edge/
   cloudsense/           # CloudTouaregSense：J9/DSI 低功耗只读采集器

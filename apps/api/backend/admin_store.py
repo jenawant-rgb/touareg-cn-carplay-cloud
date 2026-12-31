@@ -61,6 +61,8 @@ build_jobs = Table(
     Column("source_ref", String(160), nullable=False),
     Column("source_sha", String(64), nullable=True),
     Column("workflow", String(160), nullable=False, default=""),
+    Column("release_version", String(64), nullable=False, default=""),
+    Column("release_title", String(200), nullable=False, default=""),
     Column("status", String(20), nullable=False, default="queued"),
     Column("requested_by_admin_id", String(36), nullable=False),
     Column("created_at", BigInteger, nullable=False),
