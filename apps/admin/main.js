@@ -8,15 +8,18 @@ const S = {
   notice: null,
   selectedVehicle: null,
   packageLink: null,
+  wizardBuildId: null,
+  wizardReleaseSetId: null,
 };
 
 const views = [
   ["overview", "总览", null, "发布、车辆与运行状态"],
-  ["accounts", "车主账户", "accounts.read", "创建、禁用与重置车主账户"],
+  ["wizard", "发布新版", "catalog.read", "按步骤完成一次版本发布"],
+  ["builds", "代码构建（可选）", "builds.read", "可选的自托管 GitHub Runner"],
   ["vehicles", "车辆与设备", "vehicles.read", "领取码、车机与安装包"],
-  ["releases", "版本与通道", "catalog.read", "签名制品、候选版本与 stable"],
-  ["builds", "构建", "builds.read", "可选的自托管 GitHub Runner"],
-  ["packages", "安装包", "packages.read", "管理员生成的一次性下载包"],
+  ["packages", "安装包记录", "packages.read", "管理员生成的一次性下载包"],
+  ["releases", "组件与版本（高级）", "catalog.read", "签名制品、候选版本与 stable"],
+  ["accounts", "车主账户", "accounts.read", "创建、禁用与重置车主账户"],
   ["audit", "操作审计", "audit.read", "管理员敏感操作记录"],
   ["admins", "管理员", "admins.read", "独立后台账户与角色"],
 ];
@@ -233,6 +236,8 @@ function render() {
 
 function renderView() {
   switch (S.view) {
+    case "wizard":
+      return renderWizard();
     case "accounts":
       return renderAccounts();
     case "vehicles":
@@ -250,6 +255,242 @@ function renderView() {
     default:
       return renderOverview();
   }
+}
+
+function renderWizard() {
+  const bundle = S.data.wizard;
+  if (!bundle) return `<section class="panel"><div class="empty">正在准备发布向导…</div></section>`;
+  const builds = bundle.builds?.builds || [];
+  const releases = bundle.releases?.releases || [];
+  const sets = bundle.releaseSets?.releaseSets || [];
+  const channels = bundle.channels?.channels || [];
+  const vehicles = bundle.vehicles?.vehicles || [];
+  const packages = bundle.packages?.packages || [];
+  const succeededBuilds = builds.filter(
+    (item) => item.status === "succeeded" && item.artifacts?.length,
+  );
+  const explicitBuild =
+    succeededBuilds.find((item) => item.id === S.wizardBuildId) || null;
+  const agent =
+    (explicitBuild &&
+      releases.find(
+        (item) =>
+          item.component === "cloudtouareg-agent" && item.version === explicitBuild.version,
+      )) ||
+    releases.find((item) => item.component === "cloudtouareg-agent");
+  const collector =
+    (explicitBuild &&
+      releases.find(
+        (item) =>
+          item.component === "CloudTouaregSense.jar" && item.version === explicitBuild.version,
+      )) ||
+    releases.find((item) => item.component === "CloudTouaregSense.jar");
+  const selectedBuild =
+    explicitBuild ||
+    succeededBuilds.find(
+      (item) => item.version === agent?.version && item.version === collector?.version,
+    ) ||
+    null;
+  const componentsReady = !!(agent && collector);
+  const groupedSet = sets.find((item) => {
+    if (item.status === "yanked") return false;
+    const components = item.components || [];
+    return (
+      components.some(
+        (component) =>
+          component.component === "cloudtouareg-agent" && component.version === agent?.version,
+      ) &&
+      components.some(
+        (component) =>
+          component.component === "CloudTouaregSense.jar" && component.version === collector?.version,
+      )
+    );
+  });
+  const groupedStable =
+    !!groupedSet && (groupedSet.channels || []).includes("stable");
+  const betaChannel = channels.find((item) => item.channel === "beta");
+  const stableChannel = channels.find((item) => item.channel === "stable");
+  const stableSet = stableChannel?.releaseSet || null;
+  const activeSets = sets.filter(
+    (item) => item.status === "published" && (item.channels || []).length,
+  );
+  const selectedRelease =
+    activeSets.find((item) => item.id === S.wizardReleaseSetId) ||
+    activeSets.find((item) => item.id === stableSet?.id) ||
+    activeSets[0] ||
+    null;
+  const packagesForStable = stableSet
+    ? packages.filter((item) => item.releaseVersion === stableSet.version)
+    : [];
+  const hasCandidate = sets.some((item) => item.status !== "yanked");
+  const draftSet = sets.find((item) => item.status === "draft");
+  const betaCandidate = sets.find(
+    (item) =>
+      item.status === "published" &&
+      (item.channels || []).includes("beta") &&
+      !(item.channels || []).includes("stable"),
+  );
+  let nextTitle = "准备两个组件";
+  let nextHint = "先通过代码构建，或导入管理员已签名的上传代理和采集器。";
+  if (componentsReady && (!hasCandidate || !groupedSet)) {
+    nextTitle = "创建候选版本";
+    nextHint = "这组组件还没有对应的发布版本；给它起一个版本号并创建候选版本。";
+  } else if (draftSet) {
+    nextTitle = "把候选版本发布到 Beta";
+    nextHint = "Beta 是待审批版本；需要测试车辆时可先生成它的安装包。";
+  } else if (betaCandidate) {
+    nextTitle = "批准为 Stable";
+    nextHint = "批准后，车主端“检测更新”才会读取到这个版本。";
+  } else if (stableSet && !packagesForStable.length) {
+    nextTitle = "为车辆生成安装包";
+    nextHint = "选择车辆，生成一次性下载链接，交给车主解压到 U 盘安装。";
+  } else if (stableSet) {
+    nextTitle = "这次发布已完成";
+    nextHint = "stable 已生效，安装包也已生成。后续车机升级不需要再制作 U 盘。";
+  }
+  const usedVersions = new Set(sets.map((item) => item.version));
+  const suggestedVersion = groupedSet
+    ? ""
+    : (selectedBuild && !usedVersions.has(selectedBuild.version) && selectedBuild.version) ||
+      (agent && !usedVersions.has(agent.version) && agent.version) ||
+      "";
+  const option = (item, current) =>
+    `<option value="${esc(item.id)}" ${item.id === current?.id ? "selected" : ""}>${esc(item.version)}</option>`;
+  const releaseCards = sets
+    .filter((item) => item.status !== "yanked")
+    .slice(0, 8)
+    .map((item) => {
+      const releaseChannels = item.channels || [];
+      const actions = [];
+      if (
+        can("catalog.publish.beta") &&
+        !releaseChannels.includes("beta") &&
+        !releaseChannels.includes("stable") &&
+        item.status !== "yanked"
+      ) {
+        actions.push(
+          `<button class="btn small primary" data-action="release-publish" data-id="${esc(item.id)}" data-channel="beta">发布为 Beta 候选</button>`,
+        );
+      }
+      if (
+        can("catalog.publish.stable") &&
+        item.status === "published" &&
+        !releaseChannels.includes("stable")
+      ) {
+        actions.push(
+          `<button class="btn small primary" data-action="release-publish" data-id="${esc(item.id)}" data-channel="stable">批准为 Stable 稳定版</button>`,
+        );
+      }
+      if (
+        item.status === "published" &&
+        !releaseChannels.includes("stable") &&
+        !can("catalog.publish.stable")
+      ) {
+        actions.push(`<span class="helper">已到 Beta，等待发布审批角色批准 Stable</span>`);
+      }
+      if (item.status === "draft" && !can("catalog.publish.beta")) {
+        actions.push(`<span class="helper">草稿已创建，等待发布管理员发布为 Beta 候选</span>`);
+      }
+      return `<div class="row-card ${item.id === selectedRelease?.id ? "active" : ""}">
+        <div class="row-card-top"><div><h3>${esc(item.version)} ${item.title ? "· " + esc(item.title) : ""}</h3>
+          <p>上传代理 ${esc(item.components.find((c) => c.component === "cloudtouareg-agent")?.version || "—")} · 采集器 ${esc(item.components.find((c) => c.component === "CloudTouaregSense.jar")?.version || "—")}</p></div>
+          <div>${releaseChannels.includes("stable") ? pill("Stable 稳定版", "green") : releaseChannels.includes("beta") ? pill("Beta 候选", "amber") : pill("尚未发布")}</div></div>
+        ${actions.length ? `<div class="actions">${actions.join("")}</div>` : ""}
+      </div>`;
+    })
+    .join("");
+  const link = S.packageLink;
+  return `
+    <section class="wizard-next">
+      <div><small>当前下一步</small><h2>${esc(nextTitle)}</h2><p>${esc(nextHint)}</p></div>
+      <div class="wizard-next-version">
+        ${stableSet ? `<small>当前 Stable</small><b>${esc(stableSet.version)}</b>` : `<small>Stable</small><b>尚未发布</b>`}
+      </div>
+    </section>
+
+    <section class="panel wizard-step">
+      <span class="wizard-step-number">1</span>
+      <div class="panel-head"><div><h2>准备两个组件</h2><p>一个版本由“上传代理”和“采集器”组成。代码构建成功后会自动准备；也可以直接导入已签名官方组件。</p></div></div>
+      <div class="wizard-components">
+        <div class="wizard-component ${agent ? "ready" : ""}">
+          <small>上传代理</small><b>${esc(agent?.version || "尚未准备")}</b>
+          <span>${agent ? "已导入并验签" : "需要构建或导入"}</span>
+        </div>
+        <div class="wizard-component ${collector ? "ready" : ""}">
+          <small>采集器</small><b>${esc(collector?.version || "尚未准备")}</b>
+          <span>${collector ? "已导入并验签" : "需要构建或导入"}</span>
+        </div>
+      </div>
+      ${selectedBuild ? `<div class="wizard-build-source">
+        将优先使用最近一次成功构建 <b>${esc(selectedBuild.version)}</b>
+        <span class="mono">${esc(selectedBuild.sourceSha?.slice(0, 12) || "")}…</span>
+      </div>` : ""}
+      <div class="actions">
+        <button class="btn" type="button" data-view="builds">去代码构建（可选）</button>
+        <button class="btn" type="button" data-view="releases">导入已签名组件 / 高级管理</button>
+      </div>
+    </section>
+
+    <section class="panel wizard-step">
+      <span class="wizard-step-number">2</span>
+      <div class="panel-head"><div><h2>创建候选版本</h2><p>版本号是车主和管理员看到的名字；下面两个组件版本默认取最近成功构建。</p></div></div>
+      ${groupedSet ? `<div class="notice good">${groupedStable
+        ? `当前这组组件已经发布为 Stable 版本 <b>${esc(groupedSet.version)}</b>。要发布新的内容，请在第 1 步先构建或导入更新的组件。`
+        : `当前这组组件已经用于版本 <b>${esc(groupedSet.version)}</b>。请直接在第 3 步继续发布或审批；如果要发布新的内容，请在第 1 步先构建或导入更新的组件。`}</div>` : can("catalog.write") ? `
+        <form data-form="wizard-release-create" class="form-grid">
+          <label class="field"><span>发布版本号</span>
+            <input name="version" value="${esc(suggestedVersion)}" placeholder="例如 2027.03.1 或 0.3.0" pattern="\\d+(\\.\\d+){1,3}" required />
+            <small class="helper">只需数字和点；每个版本号只能使用一次。</small>
+          </label>
+          <label class="field"><span>版本标题（可选）</span><input name="title" value="${esc(selectedBuild?.title || "")}" maxlength="200" /></label>
+          <label class="field"><span>上传代理版本</span><select name="agentReleaseId" required>
+            ${releases.filter((item) => item.component === "cloudtouareg-agent").map((item) => option(item, agent)).join("")}
+          </select></label>
+          <label class="field"><span>采集器版本</span><select name="collectorReleaseId" required>
+            ${releases.filter((item) => item.component === "CloudTouaregSense.jar").map((item) => option(item, collector)).join("")}
+          </select></label>
+          <label class="field wide"><span>更新说明（会显示给车主）</span><textarea name="notes" maxlength="2000" placeholder="用大白话写清这次更新解决了什么。"></textarea></label>
+          <div class="wide actions"><button class="btn primary" type="submit" ${!componentsReady ? "disabled" : ""}>创建候选版本</button>
+            ${!componentsReady ? `<span class="helper">请先完成第 1 步。</span>` : ""}
+          </div>
+        </form>` : `<div class="empty">当前角色可以查看和审批版本，但不能创建候选版本。</div>`}
+    </section>
+
+    <section class="panel wizard-step">
+      <span class="wizard-step-number">3</span>
+      <div class="panel-head"><div><h2>发布 Beta，再批准 Stable</h2><p>Beta 是待审批候选；Stable 才会被车主端读取。两步可以由不同角色完成。</p></div></div>
+      <div class="list">${releaseCards || `<div class="empty">创建候选版本后，这里会出现“发布为 Beta 候选”按钮。</div>`}</div>
+    </section>
+
+    <section class="panel wizard-step">
+      <span class="wizard-step-number">4</span>
+      <div class="panel-head"><div><h2>为车辆生成安装包</h2><p>新装或首次升级需要 U 盘安装包；之后在车主 PWA 里检测更新即可。</p></div></div>
+      ${can("packages.write") && activeSets.length && vehicles.length ? `
+        <form data-form="wizard-package" class="form-grid">
+          <label class="field"><span>要安装的版本</span><select name="releaseSetId" required>
+            ${activeSets.map((item) => `<option value="${esc(item.id)}" ${item.id === selectedRelease?.id ? "selected" : ""}>${esc(item.version)} · ${(item.channels || []).includes("stable") ? "Stable 稳定版" : "Beta 候选（仅管理员测试）"}</option>`).join("")}
+          </select></label>
+          <label class="field"><span>车辆</span><select name="vehicleId" required>
+            ${vehicles.map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("")}
+          </select></label>
+          <div class="wide actions"><button class="btn primary" type="submit">生成安装包并取得下载链接</button>
+            <span class="helper">链接只显示一次，默认 72 小时内有效，下载后即失效。</span>
+          </div>
+        </form>` : `<div class="empty">${!activeSets.length ? "完成第 3 步后，这里才能生成安装包。" : !vehicles.length ? "还没有车辆，请先到“车辆与设备”创建车辆。" : "当前角色不能生成安装包。"}</div>`}
+      ${link ? `<div class="download-box"><b>一次性下载链接</b>
+        <a href="${esc(link.downloadPath)}" download>${esc(link.filename)}</a>
+        <small class="sub">${fmtSize(link.size)} · 版本 ${esc(link.releaseVersion || "—")} · 有效至 ${fmtTime(link.expiresAt)} · 仅可下载一次，离开页面前请保存</small>
+      </div>` : ""}
+    </section>
+
+    <section class="panel wizard-step">
+      <span class="wizard-step-number">5</span>
+      <div class="panel-head"><div><h2>交给车主并完成后续升级</h2><p>这一步不需要管理员再操作。</p></div></div>
+      <div class="wizard-steps-text">
+        <div><b>首次安装</b><span>把下载的 ZIP 发给车主，解压到 U 盘根目录，在车机上安装。</span></div>
+        <div><b>后续升级</b><span>车机联网后，管理员在后台发布新的 Stable；车主在设置里点“检测更新”并确认安装。</span></div>
+      </div>
+    </section>`;
 }
 
 function renderOverview() {
@@ -287,6 +528,10 @@ function renderOverview() {
         .join("")}
     </section>
     ${warnings.length ? `<div class="notice">${warnings.map(esc).join(" ")}</div>` : ""}
+    ${can("catalog.read") ? `<section class="wizard-next">
+      <div><small>发布入口</small><h2>要发布一个新版本？从这里开始</h2><p>向导会按顺序告诉你：准备组件、创建版本、发布 Stable、生成安装包。</p></div>
+      <button class="btn primary" type="button" data-view="wizard">开始发布一个新版本</button>
+    </section>` : ""}
     <section class="split">
       <div class="panel">
         <div class="panel-head"><div><h2>发布通道</h2><p>车主端只读取 stable；stable 必须先进入 beta 再由发布审批角色批准。</p></div></div>
@@ -527,6 +772,7 @@ function renderBuilds() {
         ${item.artifacts?.length ? `<p>${item.artifacts.map((artifact) => `${esc(componentLabels[artifact.component] || artifact.component)} ${esc(artifact.version)} · ${esc(artifact.sha256.slice(0, 12))}…`).join("<br />")}</p>` : ""}
         ${item.error ? `<p style="color:#9d2f2f">${esc(item.error)}</p>` : ""}
         <p>请求 ${fmtTime(item.createdAt)} · 构建 ${fmtTime(item.startedAt)} · 完成 ${fmtTime(item.finishedAt)}</p>
+        ${item.status === "succeeded" && can("catalog.write") ? `<div class="actions"><button class="btn primary small" type="button" data-action="wizard-from-build" data-id="${esc(item.id)}">用这次构建创建发布版本</button></div>` : ""}
       </div>`,
     )
     .join("");
@@ -638,6 +884,16 @@ async function loadView(view = S.view, { keepNotice = false } = {}) {
     if (view === "overview") {
       const [overview, channels] = await Promise.all([api("overview"), api("channels")]);
       S.data = { overview, channels };
+    } else if (view === "wizard") {
+      const [builds, releases, releaseSets, channels, vehicles, packages] = await Promise.all([
+        api("builds"),
+        api("firmware-releases"),
+        api("release-sets"),
+        api("channels"),
+        api("vehicles"),
+        api("install-packages"),
+      ]);
+      S.data = { wizard: { builds, releases, releaseSets, channels, vehicles, packages } };
     } else if (view === "accounts") {
       S.data = { accounts: await api(`accounts?query=${encodeURIComponent(S.data.accountQuery || "")}`) };
     } else if (view === "vehicles") {
@@ -716,18 +972,31 @@ async function perform(action, button) {
       S.packageLink = { ...result.package, vehicleId: id };
       showNotice("安装包已生成。请立即通过右侧的一次性链接下载；链接只能使用一次。", "good");
       await loadView("vehicles", { keepNotice: true });
+    } else if (action === "wizard-from-build") {
+      S.wizardBuildId = id;
+      S.wizardReleaseSetId = null;
+      S.packageLink = null;
+      showNotice("已载入这次成功构建的版本。确认版本号后创建候选版本。", "good");
+      await loadView("wizard", { keepNotice: true });
     } else if (action === "release-publish") {
       const channel = button.dataset.channel;
       if (!confirm(`确认把该版本发布到 ${channel} 通道？`)) return;
       await api(`release-sets/${id}/publish`, "POST", { channel });
-      showNotice(`${channel} 通道已更新。`, "good");
-      await loadView("releases", { keepNotice: true });
+      S.wizardReleaseSetId = id;
+      showNotice(
+        channel === "stable"
+          ? "已批准为 Stable 稳定版。下一步：为车辆生成安装包。"
+          : "已标记为 Beta 候选。下一步：确认后批准为 Stable。",
+        "good",
+      );
+      await loadView(S.view, { keepNotice: true });
     } else if (action === "release-yank") {
       if (!confirm("撤回该版本？stable/beta 引用、未下载安装包和未完成更新指令都会失效，且不可恢复。")) return;
       await api(`release-sets/${id}/yank`, "POST");
       showNotice("版本已撤回，关联的安装包与未完成指令已失效。", "good");
       S.packageLink = null;
-      await loadView("releases", { keepNotice: true });
+      if (S.wizardReleaseSetId === id) S.wizardReleaseSetId = null;
+      await loadView(S.view, { keepNotice: true });
     } else if (action === "admin-disable") {
       if (!confirm("禁用该管理员并撤销其全部后台会话？")) return;
       await api(`admins/${id}/disable`, "POST");
@@ -820,6 +1089,34 @@ document.addEventListener("submit", async (event) => {
       });
       showNotice("发布集合草稿已创建。", "good");
       await loadView("releases", { keepNotice: true });
+    } else if (action === "wizard-release-create") {
+      const result = await api("release-sets", "POST", {
+        version: values.get("version"),
+        title: values.get("title") || "",
+        notes: values.get("notes") || "",
+        components: {
+          "cloudtouareg-agent": values.get("agentReleaseId"),
+          "CloudTouaregSense.jar": values.get("collectorReleaseId"),
+        },
+      });
+      S.wizardReleaseSetId = result.releaseSet?.id || null;
+      showNotice("候选版本已创建。下一步：发布为 Beta 候选。", "good");
+      await loadView("wizard", { keepNotice: true });
+    } else if (action === "wizard-package") {
+      const releaseSetId = values.get("releaseSetId");
+      const vehicleId = values.get("vehicleId");
+      if (!releaseSetId || !vehicleId) throw new Error("请选择版本和车辆");
+      const result = await api(`vehicles/${vehicleId}/install-packages`, "POST", {
+        releaseSetId,
+        expiresHours: 72,
+      });
+      S.packageLink = {
+        ...result.package,
+        vehicleId,
+        releaseSetId,
+      };
+      showNotice("安装包已生成。请立即下载；链接只出现一次且只能下载一次。", "good");
+      await loadView("wizard", { keepNotice: true });
     } else if (action === "build-create") {
       const result = await api("builds", "POST", {
         sourceRef: values.get("sourceRef"),
@@ -827,7 +1124,7 @@ document.addEventListener("submit", async (event) => {
         title: values.get("title") || "",
       });
       showNotice(
-        `构建已派发，commit ${result.build?.sourceSha || ""}。Runner 完成后可回到“版本与通道”创建发布集合。`,
+        `构建已派发，commit ${result.build?.sourceSha || ""}。Runner 完成后，在构建任务上点“用这次构建创建发布版本”。`,
         "good",
       );
       await loadView("builds", { keepNotice: true });
